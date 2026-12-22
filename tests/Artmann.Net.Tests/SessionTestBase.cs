@@ -1,0 +1,112 @@
+namespace Artmann.Net.Tests
+{
+    // A host session on a counter game, and the clients that join it.
+    public abstract class SessionTestBase
+    {
+        protected const float Never = 1000f;
+
+        protected CounterGame game;
+        protected HostSession host;
+        protected INetListener listener;
+        protected readonly NetFrames frames = new();
+
+        private readonly List<Client> _clients = new();
+
+        protected virtual string Password => null;
+
+        [SetUp]
+        public void Listen()
+        {
+            _clients.Clear();
+            game = new CounterGame();
+            host = new HostSession(game) { sendInterval = 0f };
+            game.host = host;
+            listener = StartListener();
+            host.Listen(listener, new NetHostSettings { hostName = "Host", password = Password });
+        }
+
+        [TearDown]
+        public void Stop()
+        {
+            foreach (var client in _clients)
+            {
+                client.session.Disconnect();
+            }
+
+            host.Stop();
+        }
+
+        protected virtual INetListener StartListener()
+        {
+            return new LoopbackListener();
+        }
+
+        protected virtual ITransport OpenLink()
+        {
+            return ((LoopbackListener)listener).Connect();
+        }
+
+        // Real sockets need wall time between frames; loopback doesn't.
+        protected virtual void WaitForNetwork()
+        {
+        }
+
+        protected Client Connect(byte fingerprint = 1, string password = null)
+        {
+            var clientGame = new CounterGame { fingerprint = new[] { fingerprint } };
+            var client = new Client { game = clientGame, session = new ClientSession(clientGame) };
+            client.session.Connect(OpenLink(), new HelloMessage { protocol = NetProtocol.Version, name = "Client" }, password ?? Password ?? "");
+            _clients.Add(client);
+            return client;
+        }
+
+        protected Client Join()
+        {
+            var client = Connect();
+            FramesUntil(() => client.session.State == NetClientState.Ready);
+            Assert.That(client.session.LoadWorld(), Is.True);
+            return client;
+        }
+
+        protected void FramesUntil(Func<bool> done, int maxFrames = 500)
+        {
+            for (var i = 0; i < maxFrames && !done(); i++)
+            {
+                Frame();
+            }
+        }
+
+        protected void Frames(int count)
+        {
+            for (var i = 0; i < count; i++)
+            {
+                Frame();
+            }
+        }
+
+        // The host's frame, then every client's.
+        protected void Frame(float seconds = 0f)
+        {
+            game.StartFrame();
+            host.Receive(seconds);
+            host.Update(seconds);
+            WaitForNetwork();
+            foreach (var client in _clients)
+            {
+                client.session.Update(seconds);
+            }
+        }
+
+        // A hello as ClientSession sends it, for tests that talk to the host on a bare link.
+        protected HelloMessage Hello(string name, byte[] proof = null)
+        {
+            return new HelloMessage { protocol = NetProtocol.Version, name = name, proof = proof, fingerprint = game.Fingerprint() };
+        }
+
+        protected class Client
+        {
+            public CounterGame game;
+            public ClientSession session;
+        }
+    }
+}

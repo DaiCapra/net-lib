@@ -1,0 +1,543 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+
+namespace Artmann.Net
+{
+    public enum NetClientState
+    {
+        Idle,
+        Connecting,
+
+        // In the host's lobby: welcomed, waiting for the host to start the game.
+        Lobby,
+        Downloading,
+
+        // The host's world is here; LoadWorld hands it to the game. Updates wait until then.
+        Ready,
+        Joined,
+        Refused,
+        Disconnected,
+    }
+
+    // Client: an admin login was answered, or admin ended.
+    public struct NetAdminState
+    {
+        public bool isAdmin;
+
+        // The server promoted this player: keep it to log in next time (LoginAdminKey).
+        public byte[] key;
+
+        // The answer to LoginAdminKey.
+        public bool isKeyLogin;
+
+        // The answer to LoginAdmin (a typed password). Neither: the server promoted or demoted.
+        public bool isPasswordLogin;
+    }
+
+    // A client's side of a session, with no game in it: the host's world and updates reach the game as bytes
+    // (INetClientGame). Call Update every frame. Once the world is in (WorldReady), the game's load flow calls
+    // LoadWorld, under its loading screen. From then on the game gets the host's updates, and sends its
+    // commands with Send.
+    public class ClientSession
+    {
+        // The host sends every send interval, even with nothing changed, so a gap this long
+        // means it stalled or the link dropped.
+        public const float HostSilentAfter = 1.5f;
+
+        private readonly INetClientGame _game;
+        private readonly NetFrames _frames = new();
+        private readonly List<NetPlayer> _players = new();
+
+        // When each command still waiting for its reply was sent (Stopwatch ticks), by request.
+        private readonly Dictionary<uint, long> _sentAt = new();
+
+        // Frames that arrive once the snapshot is in, handled after LoadWorld.
+        private readonly List<byte[]> _held = new();
+        private readonly PartAssembly _joinParts = new();
+        private readonly PasswordProof _passwordProof = new();
+        private float _elapsed;
+        private float _lastSnapshotProgressAt;
+        private float _sinceHostFrame;
+        private ITransport _link;
+
+        // Waiting for the host's challenge.
+        private HelloMessage _hello;
+        private string _password;
+        private string _adminPassword;
+        private byte[] _adminLoginKey;
+        private AdminLogin _sentLogin;
+
+        public ClientSession(INetClientGame game)
+        {
+            _game = game;
+        }
+
+        // The host said who is in the session (Players).
+        public event Action PlayersChanged;
+
+        // The host's lobby state changed (Lobby).
+        public event Action LobbyChanged;
+
+        // The host's world has arrived; LoadWorld can hand it to the game. A lobby player's game
+        // starts loading here.
+        public event Action WorldReady;
+
+        // The host stopped sending (a hitch or a dropped link), and is sending again.
+        public event Action HostSilent;
+        public event Action HostBack;
+        public event Action<NetAdminState> AdminChanged;
+
+        // The host answered an admin command: whether it worked, and what it said.
+        public event Action<bool, string> AdminReplied;
+
+        // The session ended: refused, left on purpose, or the link dropped. The last is true when the link
+        // dropped while joined (not refused, not left on purpose). State says how it ended.
+        public event Action<NetRefusal, NetDisconnectReason, bool> Disconnected;
+
+        // An update of this many bytes came off the link. It reaches the game now, or after LoadWorld.
+        public event Action<int> UpdateReceived;
+        public event Action<NetLogLevel, string> Logged;
+
+        public NetClientState State { get; private set; }
+        public NetRefusal Refusal { get; private set; }
+
+        // The host's game version when it refused this one, else null.
+        public string HostVersion { get; private set; }
+        public int PlayerId { get; private set; }
+
+        // The host's lobby state (the game's bytes) while in the lobby; null otherwise.
+        public byte[] Lobby { get; private set; }
+        public IReadOnlyList<NetPlayer> Players => _players;
+
+        // Download progress of the join snapshot.
+        public int SnapshotBytesReceived => _joinParts.Received;
+        public int SnapshotBytesTotal => _joinParts.Total;
+        public bool IsSnapshotQueued { get; private set; }
+        public int SnapshotQueueUpdates { get; private set; }
+
+        // Time from sending the last answered command to its reply.
+        public float LastRoundTripMs { get; private set; }
+        public bool IsHostSilent { get; private set; }
+
+        // The host lets players log in as admin; this player has.
+        public bool HostHasAdmin { get; private set; }
+        public bool IsAdmin { get; private set; }
+
+        // The hello goes out when the host's challenge arrives, with a proof of the password and the
+        // game's fingerprint. Once per session: a rejoin is a new session.
+        public void Connect(ITransport link, HelloMessage hello, string password)
+        {
+            Disconnect();
+            _link = link;
+            _lastSnapshotProgressAt = _elapsed;
+            State = NetClientState.Connecting;
+            Refusal = NetRefusal.None;
+            HostVersion = null;
+            PlayerId = 0;
+            _players.Clear();
+            _hello = hello;
+            _password = password;
+        }
+
+        public void Disconnect()
+        {
+            if (_link == null)
+            {
+                return;
+            }
+
+            End(NetClientState.Idle);
+        }
+
+        public void Update(float deltaSeconds)
+        {
+            if (_link == null)
+            {
+                return;
+            }
+
+            _elapsed += deltaSeconds;
+
+            // Ready: the rest is held until the world is loaded, but still read, so a lost host shows.
+            while (_link != null && _link.TryReceive(out var frame))
+            {
+                HeardFromHost();
+                NoteUpdate(frame);
+                if (State == NetClientState.Ready)
+                {
+                    _held.Add(frame);
+                }
+                else
+                {
+                    Handle(frame);
+                }
+            }
+
+            if (_link == null)
+            {
+                return;
+            }
+
+            if (State == NetClientState.Joined)
+            {
+                // After reading: a client hitch with frames already waiting is not a silent host.
+                WatchForSilence(deltaSeconds);
+            }
+
+            if (!_link.IsConnected)
+            {
+                End(NetClientState.Disconnected);
+            }
+        }
+
+        // Hands the host's world to the game (INetClientGame.OnSnapshot), then what arrived since.
+        // False when the world could not load; the session is ended then.
+        public bool LoadWorld()
+        {
+            if (State != NetClientState.Ready)
+            {
+                return false;
+            }
+
+            while (_link.TryReceive(out var frame))
+            {
+                NoteUpdate(frame);
+                _held.Add(frame);
+            }
+
+            if (!_link.IsConnected || !TryLoadSnapshot())
+            {
+                End(NetClientState.Disconnected);
+                return false;
+            }
+
+            _joinParts.Clear();
+            State = NetClientState.Joined;
+            HandleHeld();
+            return true;
+        }
+
+        // A command, as the game's bytes, under a number the game picks. The reply comes back with
+        // the same number (INetClientGame.OnReply). Only while joined.
+        public void Send(uint request, byte[] command)
+        {
+            if (State != NetClientState.Joined)
+            {
+                return;
+            }
+
+            _sentAt[request] = Stopwatch.GetTimestamp();
+            _link.Send(_frames.EncodePlain(NetMessageKind.Command, new CommandMessage { request = request, bytes = command }));
+        }
+
+        // The game's own message to the host's game. Only while joined.
+        public void SendMessage(byte[] message)
+        {
+            if (State == NetClientState.Joined)
+            {
+                _link.Send(_frames.Wrap(NetMessageKind.Message, message));
+            }
+        }
+
+        // Puts what was sent on the wire now, so a click doesn't wait for the link's own timer.
+        public void Flush()
+        {
+            _link?.Flush();
+        }
+
+        // The host answers with a challenge; the password itself never goes out.
+        public void LoginAdmin(string password)
+        {
+            if (_link == null)
+            {
+                return;
+            }
+
+            _adminPassword = password ?? "";
+            _link.Send(_frames.EncodePlain(NetMessageKind.AdminChallengeRequest, 0));
+        }
+
+        // With the key the server gave when it promoted this player (NetAdminState.key).
+        public void LoginAdminKey(byte[] key)
+        {
+            if (_link == null || key == null)
+            {
+                return;
+            }
+
+            _adminLoginKey = key;
+            _link.Send(_frames.EncodePlain(NetMessageKind.AdminChallengeRequest, 0));
+        }
+
+        // Argument is null for a command that takes none.
+        public void SendAdminCommand(string command, string argument = null)
+        {
+            _link?.Send(_frames.EncodePlain(NetMessageKind.AdminCommand, new AdminCommandMessage { command = command, argument = argument }));
+        }
+
+        private void NoteUpdate(byte[] frame)
+        {
+            if (_frames.KindOf(frame) == NetMessageKind.Update)
+            {
+                UpdateReceived?.Invoke(frame.Length - 1);
+            }
+        }
+
+        // Whatever the host sends, a bad frame ends the session instead of throwing out of Update.
+        private void Handle(byte[] frame)
+        {
+            try
+            {
+                HandleFrame(frame);
+            }
+            catch (Exception e)
+            {
+                Log(NetLogLevel.Error, $"Host sent a frame that could not be handled: {e}");
+                if (_link != null)
+                {
+                    End(NetClientState.Disconnected);
+                }
+            }
+        }
+
+        private void HandleFrame(byte[] frame)
+        {
+            switch (_frames.KindOf(frame))
+            {
+                case NetMessageKind.Challenge:
+                    OnChallenge(_frames.Decode<ChallengeMessage>(frame));
+                    break;
+                case NetMessageKind.Lobby:
+                    Lobby = _frames.Decode<LobbyMessage>(frame).state ?? Array.Empty<byte>();
+                    LobbyChanged?.Invoke();
+                    break;
+                case NetMessageKind.Welcome:
+                    OnWelcome(_frames.Decode<WelcomeMessage>(frame));
+                    break;
+                case NetMessageKind.Refused:
+                    var refused = _frames.Decode<RefusedMessage>(frame);
+                    Refusal = (NetRefusal)refused.reason;
+                    HostVersion = refused.version;
+                    End(NetClientState.Refused);
+                    break;
+                case NetMessageKind.SnapshotQueued:
+                    IsSnapshotQueued = true;
+                    SnapshotQueueUpdates++;
+                    break;
+                case NetMessageKind.SnapshotPart:
+                    OnSnapshotPart(_frames.Decode<SnapshotPartMessage>(frame));
+                    break;
+                case NetMessageKind.Update:
+                    _game.OnUpdate(_frames.BodyOf(frame));
+                    break;
+                case NetMessageKind.Reply:
+                    OnReply(_frames.Decode<ReplyMessage>(frame));
+                    break;
+                case NetMessageKind.Message:
+                    _game.OnMessage(_frames.BodyOf(frame));
+                    break;
+                case NetMessageKind.Players:
+                    SetPlayers(_frames.Decode<PlayersMessage>(frame).players);
+                    break;
+                case NetMessageKind.AdminChallenge:
+                    OnAdminChallenge(_frames.Decode<ChallengeMessage>(frame));
+                    break;
+                case NetMessageKind.AdminState:
+                    OnAdminState(_frames.Decode<AdminStateMessage>(frame));
+                    break;
+                case NetMessageKind.AdminReply:
+                    var reply = _frames.Decode<AdminReplyMessage>(frame);
+                    AdminReplied?.Invoke(reply.ok, reply.message);
+                    break;
+            }
+        }
+
+        // Only the first challenge is answered: the password is forgotten once used.
+        private void OnChallenge(ChallengeMessage challenge)
+        {
+            if (_hello == null)
+            {
+                return;
+            }
+
+            var key = _passwordProof.KeyOf(_password, challenge.salt);
+            _hello.proof = _passwordProof.ProofOf(key, challenge.nonce);
+            _hello.fingerprint = _game.Fingerprint();
+            _link.Send(_frames.EncodePlain(NetMessageKind.Hello, _hello));
+            _hello = null;
+            _password = null;
+        }
+
+        private void OnAdminChallenge(ChallengeMessage challenge)
+        {
+            if (_adminPassword == null && _adminLoginKey == null)
+            {
+                return;
+            }
+
+            var key = _adminLoginKey ?? _passwordProof.AdminKeyOf(_adminPassword, challenge.salt);
+            _sentLogin = _adminLoginKey != null ? AdminLogin.Key : AdminLogin.Password;
+            _adminPassword = null;
+            _adminLoginKey = null;
+            _link.Send(_frames.EncodePlain(NetMessageKind.AdminLogin, new AdminLoginMessage { proof = _passwordProof.ProofOf(key, challenge.nonce) }));
+        }
+
+        private void OnAdminState(AdminStateMessage state)
+        {
+            IsAdmin = state.isAdmin;
+            var isAnswer = state.key == null;
+            var change = new NetAdminState
+            {
+                isAdmin = IsAdmin,
+                key = state.key,
+                isKeyLogin = isAnswer && _sentLogin == AdminLogin.Key,
+                isPasswordLogin = isAnswer && _sentLogin == AdminLogin.Password,
+            };
+            _sentLogin = AdminLogin.None;
+            AdminChanged?.Invoke(change);
+        }
+
+        private void OnWelcome(WelcomeMessage welcome)
+        {
+            PlayerId = welcome.playerId;
+            HostHasAdmin = welcome.hasAdmin;
+            SetPlayers(welcome.players);
+            State = welcome.inLobby ? NetClientState.Lobby : NetClientState.Downloading;
+        }
+
+        // The first part ends the lobby: the host started the game.
+        private void OnSnapshotPart(SnapshotPartMessage part)
+        {
+            IsSnapshotQueued = false;
+            if (State == NetClientState.Lobby)
+            {
+                State = NetClientState.Downloading;
+                Lobby = null;
+            }
+
+            if (!_joinParts.Add(part))
+            {
+                Log(NetLogLevel.Error, "Host sent an invalid snapshot part");
+                End(NetClientState.Disconnected);
+                return;
+            }
+
+            if (_joinParts.IsComplete || _elapsed - _lastSnapshotProgressAt >= 1f)
+            {
+                _link.Send(_frames.EncodePlain(NetMessageKind.SnapshotProgress, _joinParts.Received));
+                _lastSnapshotProgressAt = _elapsed;
+            }
+
+            if (_joinParts.IsComplete)
+            {
+                State = NetClientState.Ready;
+                WorldReady?.Invoke();
+            }
+        }
+
+        private bool TryLoadSnapshot()
+        {
+            try
+            {
+                return _game.OnSnapshot(_joinParts.Bytes);
+            }
+            catch (Exception e)
+            {
+                Log(NetLogLevel.Error, $"Join snapshot could not be read: {e}");
+                return false;
+            }
+        }
+
+        private void HandleHeld()
+        {
+            for (var i = 0; i < _held.Count && _link != null; i++)
+            {
+                Handle(_held[i]);
+            }
+
+            _held.Clear();
+        }
+
+        private void OnReply(ReplyMessage reply)
+        {
+            if (_sentAt.Remove(reply.request, out var sentAt))
+            {
+                LastRoundTripMs = (Stopwatch.GetTimestamp() - sentAt) * 1000f / Stopwatch.Frequency;
+            }
+
+            _game.OnReply(reply.request, reply.bytes ?? Array.Empty<byte>());
+        }
+
+        // A message without its list is ignored.
+        private void SetPlayers(List<NetPlayer> players)
+        {
+            if (players == null)
+            {
+                return;
+            }
+
+            _players.Clear();
+            _players.AddRange(players);
+            PlayersChanged?.Invoke();
+        }
+
+        private void HeardFromHost()
+        {
+            _sinceHostFrame = 0f;
+            if (IsHostSilent)
+            {
+                IsHostSilent = false;
+                HostBack?.Invoke();
+            }
+        }
+
+        private void WatchForSilence(float deltaSeconds)
+        {
+            _sinceHostFrame += deltaSeconds;
+            if (!IsHostSilent && _sinceHostFrame >= HostSilentAfter)
+            {
+                IsHostSilent = true;
+                HostSilent?.Invoke();
+            }
+        }
+
+        private void End(NetClientState state)
+        {
+            var lost = State == NetClientState.Joined && state == NetClientState.Disconnected;
+            var reason = state == NetClientState.Disconnected ? _link.RemoteCloseReason : NetDisconnectReason.Unknown;
+            _link.Close();
+            _link = null;
+            _hello = null;
+            _password = null;
+            _adminPassword = null;
+            _adminLoginKey = null;
+            _sentLogin = AdminLogin.None;
+            HostHasAdmin = false;
+            IsAdmin = false;
+            Lobby = null;
+            IsSnapshotQueued = false;
+            SnapshotQueueUpdates = 0;
+            _joinParts.Clear();
+            _sentAt.Clear();
+            _held.Clear();
+            _sinceHostFrame = 0f;
+            IsHostSilent = false;
+            State = state;
+            Disconnected?.Invoke(Refusal, reason, lost);
+        }
+
+        private void Log(NetLogLevel level, string message)
+        {
+            Logged?.Invoke(level, message);
+        }
+
+        // Which admin login is waiting for the host's answer.
+        private enum AdminLogin
+        {
+            None,
+            Password,
+            Key,
+        }
+    }
+}

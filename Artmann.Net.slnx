@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="src/Artmann.Net/Artmann.Net.csproj" />
+  <Project Path="tests/Artmann.Net.Tests/Artmann.Net.Tests.csproj" />
+</Solution>
