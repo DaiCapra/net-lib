@@ -16,7 +16,7 @@ namespace Artmann.Net
         byte[] WriteSnapshot(int playerId);
 
         // What changed since this player's last update. Null for nothing.
-        byte[] WriteUpdate(int playerId);
+        byte[]? WriteUpdate(int playerId);
 
         // A player wants something. Answer with HostSession.Reply and the same request number, also when the
         // command can't be read. The player id is the connection's, never the client's word.
