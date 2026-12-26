@@ -48,32 +48,35 @@ namespace Artmann.Net.Server
         // Reads lines until the input ends. Runs each one in a frame.
         public void Listen(TextReader input)
         {
-            var thread = new Thread(() => Read(input)) { IsBackground = true, Name = "Server console" };
-            thread.Start();
+            StartThread(() => Read(input));
         }
 
         // On the main thread.
         public void Execute(string line)
         {
-            var words = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-            if (words.Length == 0)
+            // The one argument is the rest of the line as typed: a player's name can hold spaces, also two in a row.
+            var words = line.Trim(' ').Split(' ', 2);
+
+            // A line typed while the server stops is dropped, the game's own too: the world is saved by then.
+            if (words[0].Length == 0 || _admin.IsStopping)
             {
                 return;
             }
 
             try
             {
-                Run(line, words[0].ToLower(), words[1..]);
+                Run(line, words[0].ToLower(), words.Length > 1 ? words[1].TrimStart(' ') : null);
             }
             catch (Exception e)
             {
+                // From the game's own lines (RunLine): ServerAdmin answers for a command that throws.
                 Print($"Error: {e.Message}");
             }
 
             _lists.Refresh();
         }
 
-        private void Run(string line, string name, string[] args)
+        private void Run(string line, string name, string? argument)
         {
             var command = _admin.Commands.Find(name);
             var isOurs = command != null || name is CommandCompleter.HelpCommand or CommandCompleter.ClearCommand;
@@ -85,7 +88,7 @@ namespace Artmann.Net.Server
             Print($"> {line}");
             if (command != null)
             {
-                Run(command, args);
+                Run(command, argument);
             }
             else if (name == CommandCompleter.HelpCommand)
             {
@@ -102,17 +105,15 @@ namespace Artmann.Net.Server
             }
         }
 
-        private void Run(AdminCommand command, string[] args)
+        private void Run(AdminCommand command, string? argument)
         {
-            // The one argument is the rest of the line: a player's name can hold spaces.
-            var isRightCount = command.argument == null ? args.Length == 0 : args.Length >= 1;
-            if (!isRightCount)
+            var takesArgument = command.argument != null;
+            if (takesArgument != (argument != null))
             {
                 Print($"Use: {Usage(command)}");
                 return;
             }
 
-            var argument = command.argument == null ? null : string.Join(" ", args);
             Print(_admin.Execute(command.name, argument).message);
         }
 
@@ -140,8 +141,12 @@ namespace Artmann.Net.Server
             _writer = writer;
             var editor = new LineEditor(new CommandCompleter(_admin.Commands, _lists));
             Console.SetOut(writer);
-            var thread = new Thread(() => ReadKeys(writer, editor)) { IsBackground = true, Name = "Server console" };
-            thread.Start();
+            StartThread(() => ReadKeys(writer, editor));
+        }
+
+        private static void StartThread(ThreadStart read)
+        {
+            new Thread(read) { IsBackground = true, Name = "Server console" }.Start();
         }
 
         private void ReadKeys(PromptWriter writer, LineEditor editor)
@@ -182,11 +187,9 @@ namespace Artmann.Net.Server
         {
             try
             {
-                string? line;
-                while ((line = input.ReadLine()) != null)
+                while (input.ReadLine() is { } line)
                 {
-                    var command = line;
-                    _mainThread.Post(_ => Execute(command), null);
+                    _mainThread.Post(_ => Execute(line), null);
                 }
             }
             catch (IOException e)

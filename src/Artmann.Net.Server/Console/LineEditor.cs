@@ -152,8 +152,7 @@ namespace Artmann.Net.Server
                 return;
             }
 
-            var hint = Hint;
-            _text.Append(hint);
+            _text.Append(Hint);
             Cursor = _text.Length;
         }
 

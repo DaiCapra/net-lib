@@ -31,7 +31,7 @@ namespace Artmann.Net.Server
         public string title = "";
 
         // Opens the game's world, runs a DedicatedServer on the setup (RunInWindow) and gives back what that did. The
-        // config is the setup's own. A ServerConfigException it throws is shown as its message only.
+        // config is the setup's own, and the server has to run on that one. A ServerConfigException it throws is shown as its message only.
         public Func<ServerSetup, TConfig, bool> run = (_, _) => false;
 
         // The game can add commands of its own.
@@ -94,10 +94,11 @@ namespace Artmann.Net.Server
                 return Failure;
             }
 
+            TConfig? config = null;
             try
             {
                 Directory.CreateDirectory(folder);
-                var config = LoadConfig(folder);
+                config = LoadConfig(folder);
                 var setup = new ServerSetup
                 {
                     id = id,
@@ -117,7 +118,9 @@ namespace Artmann.Net.Server
             }
             catch (Exception e)
             {
-                Console.Error.WriteLine($"Could not start: {e}");
+                // Also from the game's cleanup, after the server ran.
+                var what = config?.wasServerUp == true ? "The server stopped on an error" : "Could not start";
+                Console.Error.WriteLine($"{what}: {e}");
                 return Failure;
             }
         }

@@ -11,8 +11,8 @@ namespace Artmann.Net.Steam
     // backlog that Flush hands over as Steam sends.
     public class SteamLink : ITransport
     {
-        internal const int CloseReasonBase = (int)ESteamNetConnectionEnd.k_ESteamNetConnectionEnd_App_Min;
-        public NetDisconnectReason RemoteCloseReason => NetDisconnectReason.Unknown;
+        // A NetDisconnectReason travels as Steam's end reason, counted from here.
+        private const int CloseReasonBase = (int)ESteamNetConnectionEnd.k_ESteamNetConnectionEnd_App_Min;
 
         // Give snapshots more room in Steam's send queue. The backlog handles overflow.
         private const int SendBufferBytes = 16 * 1024 * 1024;
@@ -43,6 +43,7 @@ namespace Artmann.Net.Steam
         }
 
         public bool IsConnected => !_closed;
+        public NetDisconnectReason RemoteCloseReason { get; private set; }
 
         public string Address { get; }
 
@@ -98,14 +99,7 @@ namespace Artmann.Net.Steam
 
         public bool TryReceive([NotNullWhen(true)] out byte[]? message)
         {
-            if (_inbox.Count == 0)
-            {
-                message = null;
-                return false;
-            }
-
-            message = _inbox.Dequeue();
-            return true;
+            return _inbox.TryDequeue(out message);
         }
 
         // Lets what is still being sent go out first, so a refusal reaches the player.
@@ -121,7 +115,7 @@ namespace Artmann.Net.Steam
             // What still waits goes to Steam before the linger, so a refusal still arrives.
             while (_backlog.TryPeek(out var frame) && SendToSteam(frame, frame.Length) == EResult.k_EResultOK)
             {
-                _backlog.Dequeue();
+                BytesSent += _backlog.Dequeue().Length;
             }
 
             ClearBacklog();
@@ -129,10 +123,25 @@ namespace Artmann.Net.Steam
             SteamNetworkingSockets.CloseConnection(_connection, code, "closed", true);
         }
 
-        // The other end closed it, or the link broke: Steam has already ended the connection.
-        public void MarkDisconnected()
+        // The reason in the far end's Close. Unknown for Steam's own end reasons.
+        internal static NetDisconnectReason ReasonOf(int endReason)
         {
+            var reason = endReason - CloseReasonBase;
+            var isOurs = reason is >= 0 and <= byte.MaxValue && Enum.IsDefined((NetDisconnectReason)reason);
+            return isOurs ? (NetDisconnectReason)reason : NetDisconnectReason.Unknown;
+        }
+
+        // The other end closed it, or the link broke: Steam has already ended the connection, with this end
+        // reason. It counts only if the far end closed first.
+        public void MarkDisconnected(int endReason = 0)
+        {
+            if (_closed)
+            {
+                return;
+            }
+
             _closed = true;
+            RemoteCloseReason = ReasonOf(endReason);
             ClearBacklog();
         }
 
@@ -192,9 +201,7 @@ namespace Artmann.Net.Steam
         // The frame in _frame waits for Steam to make room.
         private void Hold(int length)
         {
-            var copy = new byte[length];
-            Buffer.BlockCopy(_frame, 0, copy, 0, length);
-            _backlog.Enqueue(copy);
+            _backlog.Enqueue(_frame.AsSpan(0, length).ToArray());
             _backlogBytes += length;
             if (_backlogBytes > MaxBacklogBytes)
             {

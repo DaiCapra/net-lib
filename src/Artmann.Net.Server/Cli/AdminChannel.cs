@@ -22,6 +22,10 @@ namespace Artmann.Net.Server
         // stopped nobody pumps it, so Close answers these rather than leave the CLI waiting.
         private readonly HashSet<TaskCompletionSource<AdminResult>> _pending = new();
 
+        // Commands the main thread started that have no answer yet. The end of one may need a frame too, so Close
+        // answers these as well.
+        private readonly HashSet<TaskCompletionSource<AdminResult>> _started = new();
+
         // Set by the first Close: how the server ended, for any 'stop' that comes after.
         private AdminResult _closed;
         private CancellationTokenSource _cancel;
@@ -43,8 +47,9 @@ namespace Artmann.Net.Server
             _ = Task.Run(() => AcceptLoop(token));
         }
 
-        // After the shutdown save, or a crash: answers every 'stop' that waited for it, and
-        // every request the main thread will now never run. Only the first call counts.
+        // After the shutdown save, or a crash: answers every 'stop' that waited for it, every
+        // command that hasn't ended, and every request the main thread will now never run.
+        // Only the first call counts.
         public void Close(AdminResult result)
         {
             lock (_lock)
@@ -68,6 +73,13 @@ namespace Artmann.Net.Server
                 }
 
                 _pending.Clear();
+
+                foreach (var waiter in _started)
+                {
+                    waiter.TrySetResult(AdminResult.Refused("The server stopped before the command finished."));
+                }
+
+                _started.Clear();
             }
 
             _cancel?.Cancel();
@@ -154,6 +166,7 @@ namespace Artmann.Net.Server
         // On the main thread.
         private void Start(AdminRequest request, TaskCompletionSource<AdminResult> answer)
         {
+            var isStop = request.command == AdminCommands.Stop;
             lock (_lock)
             {
                 // Close already answered it.
@@ -161,23 +174,26 @@ namespace Artmann.Net.Server
                 {
                     return;
                 }
-            }
 
-            if (request.command == AdminCommands.Stop)
-            {
-                lock (_lock)
+                if (isStop)
                 {
                     _stopWaiters.Add(answer);
                 }
-
-                _admin.Execute(AdminCommands.Stop, null);
-                return;
+                else
+                {
+                    _started.Add(answer);
+                }
             }
 
             var result = _admin.Execute(request.command, request.argument);
+            if (isStop)
+            {
+                return;
+            }
+
             if (result.end == null)
             {
-                answer.TrySetResult(result);
+                Finish(answer, result);
             }
             else
             {
@@ -185,9 +201,21 @@ namespace Artmann.Net.Server
             }
         }
 
-        private static async Task AnswerAtTheEnd(Task<AdminResult> end, TaskCompletionSource<AdminResult> answer)
+        private async Task AnswerAtTheEnd(Task<AdminResult> end, TaskCompletionSource<AdminResult> answer)
         {
-            answer.TrySetResult(await end);
+            Finish(answer, await end);
+        }
+
+        // On any thread. Does nothing when Close was first: a command gets one answer.
+        private void Finish(TaskCompletionSource<AdminResult> answer, AdminResult result)
+        {
+            lock (_lock)
+            {
+                if (_started.Remove(answer))
+                {
+                    answer.TrySetResult(result);
+                }
+            }
         }
 
         private static AdminRequest Parse(string line)

@@ -28,15 +28,9 @@ namespace Artmann.Net.Server
         public static BanFile Load(string folder)
         {
             var path = Path.Combine(folder, FileName);
-            if (!File.Exists(path))
-            {
-                return new BanFile(path, new Contents());
-            }
-
             try
             {
-                var contents = JsonFiles.Read<Contents>(path);
-                contents ??= new Contents();
+                var contents = (File.Exists(path) ? JsonFiles.Read<Contents>(path) : null) ?? new Contents();
                 contents.addresses ??= new List<string>();
                 return new BanFile(path, contents);
             }
@@ -53,51 +47,40 @@ namespace Artmann.Net.Server
 
         public void Ban(string address)
         {
-            if (IsBanned(address))
+            if (!IsBanned(address))
             {
-                return;
-            }
-
-            _contents.addresses.Add(address);
-            try
-            {
-                Save();
-            }
-            catch (Exception)
-            {
-                _contents.addresses.Remove(address);
-                throw;
+                Change(addresses => addresses.Add(address));
             }
         }
 
         // False when the address wasn't banned.
         public bool Unban(string address)
         {
-            var index = _contents.addresses.IndexOf(address);
-            if (index < 0)
+            if (!IsBanned(address))
             {
                 return false;
             }
 
-            _contents.addresses.RemoveAt(index);
-            try
-            {
-                Save();
-            }
-            catch (Exception)
-            {
-                _contents.addresses.Insert(index, address);
-                throw;
-            }
-
+            Change(addresses => addresses.Remove(address));
             return true;
         }
 
-        private void Save()
+        // A failed write puts the addresses back, so memory and file agree; the error goes on.
+        private void Change(Action<List<string>> change)
         {
-            if (_path != null)
+            var before = new List<string>(_contents.addresses);
+            change(_contents.addresses);
+            try
             {
-                JsonFiles.Write(_path, _contents);
+                if (_path != null)
+                {
+                    JsonFiles.Write(_path, _contents);
+                }
+            }
+            catch (Exception)
+            {
+                _contents.addresses = before;
+                throw;
             }
         }
 

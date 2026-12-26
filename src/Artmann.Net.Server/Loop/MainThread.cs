@@ -8,22 +8,17 @@ namespace Artmann.Net.Server
     {
         private const int IdleMs = 1;
 
-        private readonly ConcurrentQueue<Work> _queue = new();
+        private readonly ConcurrentQueue<(SendOrPostCallback callback, object state)> _queue = new();
         private SynchronizationContext _previous;
         private bool _disposed;
 
+        // Again on the same thread does nothing: a server's game may have installed it already.
         public void Install()
-        {
-            _previous = Current;
-            SetSynchronizationContext(this);
-        }
-
-        // For a server whose game may have installed it already.
-        public void InstallOnce()
         {
             if (Current != this)
             {
-                Install();
+                _previous = Current;
+                SetSynchronizationContext(this);
             }
         }
 
@@ -43,7 +38,7 @@ namespace Artmann.Net.Server
 
         public override void Post(SendOrPostCallback callback, object state)
         {
-            _queue.Enqueue(new Work { callback = callback, state = state });
+            _queue.Enqueue((callback, state));
         }
 
         // Runs what came in since the last call.
@@ -65,12 +60,6 @@ namespace Artmann.Net.Server
             }
 
             return task.GetAwaiter().GetResult();
-        }
-
-        private struct Work
-        {
-            public SendOrPostCallback callback;
-            public object state;
         }
     }
 }

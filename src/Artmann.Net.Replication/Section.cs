@@ -5,9 +5,12 @@ namespace Artmann.Net.Replication
     // A declared table or value, as the replicator handles it.
     internal abstract class Section
     {
-        protected Section(string name)
+        private readonly ILogger _logger;
+
+        protected Section(string name, ILogger logger)
         {
             Name = name;
+            _logger = logger;
         }
 
         public string Name { get; }
@@ -37,5 +40,11 @@ namespace Artmann.Net.Replication
 
         // Without apply, only checks that the bytes can be read. False when something was wrong.
         public abstract bool Read(ReadOnlySpan<byte> bytes, bool apply);
+
+        protected bool Fail(string message)
+        {
+            _logger?.Log(LogLevel.Error, message);
+            return false;
+        }
     }
 }

@@ -18,7 +18,7 @@ namespace Artmann.Net.Replication
         private readonly Dictionary<string, Section> _sectionsByName = new();
         private readonly Dictionary<string, Channel> _channels = new();
         private readonly Dictionary<int, Reader> _readers = new();
-        private readonly VersionedLog<Message> _messages = new();
+        private readonly VersionedLog<(string channel, byte[] bytes)> _messages = new();
 
         private readonly NameTable _names = new();
         private readonly ArrayBufferWriter<byte> _update = new();
@@ -82,13 +82,13 @@ namespace Artmann.Net.Replication
 
         // State sent whole when it changed. hash: changes when the value does, so it isn't written just
         // to compare it. always: sent with every update, which makes one every time. onSignal: a scan
-        // looks at it only after a Signal, or when it scans everything.
+        // looks at it only after a Signal, or when a reader joins.
         public ReplicatedValue AddValue(string name, Action<IBufferWriter<byte>> write, Action<ReadOnlySpan<byte>> read, bool always = false,
             Func<ulong> hash = null, bool onSignal = false)
         {
-            var value = new ReplicatedValue();
-            Add(new ValueSection(name, write, read, always, hash, onSignal, value, _logger));
-            return value;
+            var section = new ValueSection(name, write, read, always, hash, onSignal, _logger);
+            Add(section);
+            return section.Value;
         }
 
         public Channel<T> AddChannel<T>(string name, Action<T, IBufferWriter<byte>> write, Func<ReadOnlySpan<byte>, T> read)
@@ -105,8 +105,7 @@ namespace Artmann.Net.Replication
         }
 
         // Host: finds what changed. Once a send round, before the readers' updates are written.
-        // all: leaves nothing to a sweep, for when another world was loaded.
-        public void Scan(bool all = false)
+        public void Scan()
         {
             if (!HasReaders)
             {
@@ -114,7 +113,7 @@ namespace Artmann.Net.Replication
             }
 
             Prune(_readers.Values.Min(reader => reader.since));
-            ScanSections(all);
+            ScanSections(all: false);
         }
 
         private void ScanSections(bool all)
@@ -174,7 +173,7 @@ namespace Artmann.Net.Replication
 
         internal void Queue(string channel, byte[] bytes)
         {
-            _messages.Add(new Message { channel = channel, bytes = bytes }, NextVersion);
+            _messages.Add((channel, bytes), NextVersion);
         }
 
         // Host: what the last scans found that this reader doesn't have. Null when there is nothing.
@@ -311,12 +310,7 @@ namespace Artmann.Net.Replication
             var parts = new List<UpdatePart>();
             for (var left = sections + messages; left > 0 && !reader.Failed; left--)
             {
-                if (!names.TryGet(reader.ReadVarint(), out var name))
-                {
-                    return null;
-                }
-
-                parts.Add(new UpdatePart(name, reader.ReadBlock().Length, IsMessage: (ulong)parts.Count >= sections));
+                parts.Add(new UpdatePart(reader.ReadName(names), reader.ReadBlock().Length, IsMessage: (ulong)parts.Count >= sections));
             }
 
             return reader.Failed || !reader.IsAtEnd ? null : parts;
@@ -330,9 +324,9 @@ namespace Artmann.Net.Replication
             var messages = reader.ReadVarint();
             for (; sections > 0 && !reader.Failed; sections--)
             {
-                var isNamed = _names.TryGet(reader.ReadVarint(), out var name);
+                var name = reader.ReadName(_names);
                 var bytes = reader.ReadBlock();
-                if (!isNamed)
+                if (reader.Failed)
                 {
                     return false;
                 }
@@ -349,13 +343,8 @@ namespace Artmann.Net.Replication
 
             for (; messages > 0 && !reader.Failed; messages--)
             {
-                var isNamed = _names.TryGet(reader.ReadVarint(), out var name);
+                var name = reader.ReadName(_names);
                 var bytes = reader.ReadBlock();
-                if (!isNamed)
-                {
-                    return false;
-                }
-
                 if (apply)
                 {
                     isFine &= Receive(name, bytes);
@@ -387,12 +376,6 @@ namespace Artmann.Net.Replication
         {
             _logger?.Log(LogLevel.Error, message);
             return false;
-        }
-
-        private struct Message
-        {
-            public string channel;
-            public byte[] bytes;
         }
     }
 }

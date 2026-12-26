@@ -10,14 +10,14 @@ namespace Artmann.Net.Steam
     {
         private readonly SteamMessageReader _reader = new();
         private readonly List<byte[]> _waiting = new();
+        private readonly int _maxMessageBytes;
         private HSteamNetConnection _connection;
         private SteamLink? _link;
         private bool _connected;
 
-        // Steam was read this frame. An empty read ends the frame's reads and clears it.
+        // Steam was read this frame. The session reads until nothing is left, so the last, empty
+        // read must not ask Steam again; it clears this for the next frame.
         private bool _isRead;
-
-        private readonly int _maxMessageBytes;
 
         // limits: null takes the defaults.
         public SteamConnector(NetLimits? limits = null)
@@ -77,15 +77,13 @@ namespace Artmann.Net.Steam
                 return false;
             }
 
-            ReadOncePerFrame(_link);
-            var isReceived = _link.TryReceive(out message);
-            if (!isReceived)
+            if (!_isRead && _link.IsConnected)
             {
-                // The frame's reads are done: the next one asks Steam again.
-                _isRead = false;
+                Read(_link);
             }
 
-            return isReceived;
+            _isRead = _link.TryReceive(out message);
+            return _isRead;
         }
 
         public void Close(NetDisconnectReason reason = NetDisconnectReason.Unknown)
@@ -93,16 +91,9 @@ namespace Artmann.Net.Steam
             _link?.Close(reason);
         }
 
-        // The session reads until nothing is left, so the last, empty read must not ask Steam
-        // again. Messages first: what came before the host closed (a refusal) is still read.
-        private void ReadOncePerFrame(SteamLink link)
+        // Messages first: what came before the host closed (a refusal) is still read.
+        private void Read(SteamLink link)
         {
-            if (_isRead || !link.IsConnected)
-            {
-                return;
-            }
-
-            _isRead = true;
             _reader.ReadAll(_connection, link);
             ReadState(link);
             link.Flush();
@@ -122,12 +113,7 @@ namespace Artmann.Net.Steam
                     OnConnected(link);
                     break;
                 case ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_ClosedByPeer:
-                    var reason = info.m_eEndReason - SteamLink.CloseReasonBase;
-                    if (reason > (int)NetDisconnectReason.Unknown && reason <= byte.MaxValue
-                        && Enum.IsDefined(typeof(NetDisconnectReason), (byte)reason))
-                    {
-                        RemoteCloseReason = (NetDisconnectReason)reason;
-                    }
+                    RemoteCloseReason = SteamLink.ReasonOf(info.m_eEndReason);
                     End(link);
                     break;
                 case ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_ProblemDetectedLocally:
@@ -139,11 +125,6 @@ namespace Artmann.Net.Steam
 
         private void OnConnected(SteamLink link)
         {
-            if (_connected)
-            {
-                return;
-            }
-
             _connected = true;
             foreach (var message in _waiting)
             {

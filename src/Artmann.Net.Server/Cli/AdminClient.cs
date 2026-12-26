@@ -16,12 +16,8 @@ namespace Artmann.Net.Server
 
         public static int Send(string id, string dataFolder, AdminRequest request, out AdminResult result)
         {
-            using var pipe = new NamedPipeClientStream(".", AdminAddress.For(id, dataFolder), PipeDirection.InOut, PipeOptions.CurrentUserOnly);
-            try
-            {
-                pipe.Connect(ConnectTimeoutMs);
-            }
-            catch (Exception e) when (e is TimeoutException || e is IOException || e is UnauthorizedAccessException)
+            using var pipe = Connect(id, dataFolder, ConnectTimeoutMs);
+            if (pipe == null)
             {
                 result = AdminResult.Refused($"No server is running on {Path.GetFullPath(dataFolder)}.");
                 return NotRunning;
@@ -45,15 +41,23 @@ namespace Artmann.Net.Server
 
         public static bool IsRunning(string id, string dataFolder)
         {
-            using var pipe = new NamedPipeClientStream(".", AdminAddress.For(id, dataFolder), PipeDirection.InOut, PipeOptions.CurrentUserOnly);
+            using var pipe = Connect(id, dataFolder, 0);
+            return pipe != null;
+        }
+
+        // Null when no server answers.
+        private static NamedPipeClientStream? Connect(string id, string dataFolder, int timeoutMs)
+        {
+            var pipe = new NamedPipeClientStream(".", AdminAddress.For(id, dataFolder), PipeDirection.InOut, PipeOptions.CurrentUserOnly);
             try
             {
-                pipe.Connect(0);
-                return true;
+                pipe.Connect(timeoutMs);
+                return pipe;
             }
-            catch (Exception e) when (e is TimeoutException || e is IOException || e is UnauthorizedAccessException)
+            catch (Exception e) when (e is TimeoutException or IOException or UnauthorizedAccessException)
             {
-                return false;
+                pipe.Dispose();
+                return null;
             }
         }
     }

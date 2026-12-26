@@ -8,9 +8,9 @@ namespace Artmann.Net.Server
         private readonly BanFile _bans;
         private readonly AdminFile _admins;
 
-        private volatile string[] _players = new string[0];
-        private volatile string[] _adminNames = new string[0];
-        private volatile string[] _bannedAddresses = new string[0];
+        private volatile string[] _players = [];
+        private volatile string[] _adminNames = [];
+        private volatile string[] _bannedAddresses = [];
 
         public CompletionLists(HostSession session, BanFile bans, AdminFile admins)
         {
@@ -27,21 +27,9 @@ namespace Artmann.Net.Server
         // After a join or leave, and after each typed command (a ban, a promotion).
         public void Refresh()
         {
-            var players = new List<string>();
-            foreach (var player in _session.Players)
-            {
-                players.Add(player.name);
-            }
-
-            var admins = new List<string>();
-            foreach (var entry in _admins.Admins)
-            {
-                admins.Add(entry.name);
-            }
-
-            _players = players.ToArray();
-            _adminNames = admins.ToArray();
-            _bannedAddresses = new List<string>(_bans.Addresses).ToArray();
+            _players = _session.Players.Select(player => player.name).ToArray();
+            _adminNames = _admins.Admins.Select(entry => entry.name).ToArray();
+            _bannedAddresses = _bans.Addresses.ToArray();
         }
     }
 }

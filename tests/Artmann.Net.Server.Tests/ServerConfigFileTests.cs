@@ -1,29 +1,20 @@
 namespace Artmann.Net.Server.Tests
 {
-    public class ServerConfigFileTests
+    public class ServerConfigFileTests : FolderTestBase
     {
-        private string _folder;
         private string _path;
 
         [SetUp]
-        public void MakeFolder()
+        public void SetPath()
         {
-            _folder = Path.Combine(Path.GetTempPath(), "net-server-config-tests", Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(_folder);
-            _path = Path.Combine(_folder, ServerConfigFile.FileName);
-        }
-
-        [TearDown]
-        public void RemoveFolder()
-        {
-            Directory.Delete(_folder, recursive: true);
+            _path = Path.Combine(folder, ServerConfigFile.FileName);
         }
 
         // The server's own fields first, then the game's.
         [Test]
         public void First_Run_Writes_Every_Key()
         {
-            var result = ServerConfigFile.Load<CounterConfig>(_folder);
+            var result = ServerConfigFile.Load<CounterConfig>(folder);
 
             Assert.That(result.isNew, Is.True);
             Assert.That(File.ReadAllLines(_path), Is.EqualTo(new[]
@@ -48,16 +39,16 @@ namespace Artmann.Net.Server.Tests
                 "  }",
                 "}",
             }));
-            Assert.That(Directory.GetFiles(_folder), Is.EqualTo(new[] { _path }), "a temp file is left");
+            Assert.That(Directory.GetFiles(folder), Is.EqualTo(new[] { _path }), "a temp file is left");
         }
 
         [Test]
         public void Written_File_Reads_Back_The_Same()
         {
-            ServerConfigFile.Load<CounterConfig>(_folder);
+            ServerConfigFile.Load<CounterConfig>(folder);
             var text = File.ReadAllText(_path);
 
-            var read = ServerConfigFile.Load<CounterConfig>(_folder);
+            var read = ServerConfigFile.Load<CounterConfig>(folder);
 
             Assert.That(read.isNew, Is.False);
             Assert.That(read.defaulted, Is.Empty);
@@ -70,7 +61,7 @@ namespace Artmann.Net.Server.Tests
         {
             Write("{\n // mine\n \"port\": \"9000\", \"mode\": \"down\", \"world\": {\"start\": 12,}, \"log\": {\"level\": \"Warning\"},\n}");
 
-            var config = ServerConfigFile.Load<CounterConfig>(_folder).config;
+            var config = ServerConfigFile.Load<CounterConfig>(folder).config;
 
             Assert.That(config.port, Is.EqualTo(9000));
             Assert.That(config.mode, Is.EqualTo(CountMode.Down));
@@ -87,7 +78,7 @@ namespace Artmann.Net.Server.Tests
             const string text = "{\"port\": 9000, \"world\": {\"name\": \"Away\"}}";
             Write(text);
 
-            var result = ServerConfigFile.Load<CounterConfig>(_folder);
+            var result = ServerConfigFile.Load<CounterConfig>(folder);
 
             Assert.That(result.defaulted, Is.EqualTo(new[] { "world.start", "name", "password", "adminPassword", "maxPlayers", "maxWorldUploads", "pauseWhenEmpty", "log", "mode" }));
             Assert.That(File.ReadAllText(_path), Is.EqualTo(text));
@@ -138,13 +129,13 @@ namespace Artmann.Net.Server.Tests
         [Test]
         public void Save_Key_Keeps_Hand_Edits()
         {
-            var config = ServerConfigFile.Load<CounterConfig>(_folder).config;
+            var config = ServerConfigFile.Load<CounterConfig>(folder).config;
             Write("{\"port\": 1, \"port\": 9000, \"name\": \"Edited By Hand\", \"mode\": \"Up\"}");
 
             config.mode = CountMode.Down;
-            ServerConfigFile.SaveKey(_folder, config, nameof(config.mode));
+            ServerConfigFile.SaveKey(folder, config, nameof(config.mode));
 
-            var loaded = ServerConfigFile.Load<CounterConfig>(_folder).config;
+            var loaded = ServerConfigFile.Load<CounterConfig>(folder).config;
             Assert.That(loaded.name, Is.EqualTo("Edited By Hand"));
             Assert.That(loaded.port, Is.EqualTo(9000));
             Assert.That(loaded.mode, Is.EqualTo(CountMode.Down));
@@ -153,9 +144,9 @@ namespace Artmann.Net.Server.Tests
         [Test]
         public void Save_Key_Writes_A_Missing_File_Whole()
         {
-            ServerConfigFile.SaveKey(_folder, new CounterConfig { mode = CountMode.Down }, "mode");
+            ServerConfigFile.SaveKey(folder, new CounterConfig { mode = CountMode.Down }, "mode");
 
-            Assert.That(ServerConfigFile.Load<CounterConfig>(_folder).defaulted, Is.Empty);
+            Assert.That(ServerConfigFile.Load<CounterConfig>(folder).defaulted, Is.Empty);
         }
 
         private void Write(string text)
@@ -165,7 +156,7 @@ namespace Artmann.Net.Server.Tests
 
         private void AssertRefused(string message)
         {
-            Assert.That(() => ServerConfigFile.Load<CounterConfig>(_folder), Throws.InstanceOf<ServerConfigException>().With.Message.Contains(message));
+            Assert.That(() => ServerConfigFile.Load<CounterConfig>(folder), Throws.InstanceOf<ServerConfigException>().With.Message.Contains(message));
         }
 
         private enum CountMode

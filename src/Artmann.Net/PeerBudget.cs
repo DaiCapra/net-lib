@@ -32,8 +32,7 @@ namespace Artmann.Net
         // False when the frame is over budget.
         public bool TrySpend(int frameBytes)
         {
-            var isAffordable = _frames >= 1f && _bytes >= frameBytes;
-            if (!isAffordable)
+            if (_frames < 1f || _bytes < frameBytes)
             {
                 return false;
             }

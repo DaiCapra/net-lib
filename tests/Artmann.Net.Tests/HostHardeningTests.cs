@@ -72,6 +72,19 @@ namespace Artmann.Net.Tests
             Assert.That(joined.name.Length, Is.LessThanOrEqualTo(24));
         }
 
+        // The server's console finds a player by name, and trims what is typed.
+        [Test]
+        public void Name_Cut_At_A_Space_Does_Not_End_In_It()
+        {
+            var start = new string('a', new NetLimits().maxNameLength - 1);
+            var link = OpenLink();
+            SendHello(link, ReadChallenge(link), Password, start + " Smith");
+
+            Frames(3);
+
+            Assert.That(host.Players.Single(player => !player.isHost).name, Is.EqualTo(start));
+        }
+
         [Test]
         public void Flooding_Client_Is_Closed()
         {
@@ -116,16 +129,7 @@ namespace Artmann.Net.Tests
         private ChallengeMessage ReadChallenge(ITransport link)
         {
             Frames(1);
-            while (link.TryReceive(out var frame))
-            {
-                if (frames.KindOf(frame) == NetMessageKind.Challenge)
-                {
-                    return frames.Decode<ChallengeMessage>(frame);
-                }
-            }
-
-            Assert.Fail("The host sent no challenge.");
-            return null;
+            return frames.Decode<ChallengeMessage>(Received(link, NetMessageKind.Challenge).Single());
         }
     }
 }

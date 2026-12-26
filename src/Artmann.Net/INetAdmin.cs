@@ -1,5 +1,3 @@
-using System.Collections.Generic;
-
 namespace Artmann.Net
 {
     // Runs an admin command that a logged-in player sent from the game. The dedicated

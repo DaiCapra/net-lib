@@ -20,14 +20,14 @@ namespace Artmann.Net.Replication
         private readonly HashSet<ulong>[] _slices;
         private int _slice;
 
+        // The scan under way compares every row. Still set after one that threw, so the next does it over.
+        private bool _isScanOfAll;
+
         private readonly List<ulong> _touched = new();
         private readonly HashSet<ulong> _touchedIds = new();
 
-        // The next scan compares every row, so touching one changes nothing. Always so without readers.
-        private bool _compareAll = true;
-
         private readonly List<ulong> _ids = new();
-        private readonly List<RowParts.Part> _parts = new();
+        private readonly List<(string name, Range range)> _parts = new();
         private readonly List<string> _goneParts = new();
 
         internal ComparedTable(string name, IRows rows, int sweep, NameTable names)
@@ -51,12 +51,12 @@ namespace Artmann.Net.Replication
 
         // Host: the next scan compares every row anyway, so there is no need to look for rows to touch.
         // Always so without readers.
-        public bool ComparesAll => _compareAll || _sweep == 1;
+        public bool ComparesAll { get; private set; } = true;
 
         // Host: the next scan compares this row, which may be new or gone.
         public void Touch(ulong id)
         {
-            if (!_compareAll && _touchedIds.Add(id))
+            if (!ComparesAll && _touchedIds.Add(id))
             {
                 _touched.Add(id);
             }
@@ -65,16 +65,20 @@ namespace Artmann.Net.Replication
         // Host: the next scan compares every row.
         public void Signal()
         {
-            _compareAll = true;
+            ComparesAll = true;
         }
 
         void ITable.Scan(ulong version, bool all, List<ulong> removed)
         {
             LastScanRows = 0;
             _writer.StartScan();
-            _compareAll |= all || _sweep == 1;
-            if (_compareAll)
+            _isScanOfAll |= ComparesAll || all;
+
+            // Before the first compare: a signal or touch made during the scan is for the next one.
+            ComparesAll = _sweep == 1;
+            if (_isScanOfAll)
             {
+                ClearTouched();
                 CompareAll(version);
             }
             else
@@ -84,11 +88,7 @@ namespace Artmann.Net.Replication
             }
 
             CompareCounts(version, removed);
-            if (_compareAll)
-            {
-                ClearTouched();
-                _compareAll = false;
-            }
+            _isScanOfAll = false;
         }
 
         private void CompareAll(ulong version)
@@ -101,15 +101,25 @@ namespace Artmann.Net.Replication
             }
         }
 
-        // By index: a new row can touch others.
+        // By index: a new row can touch others. One this scan has compared already waits for the next, so
+        // rows that touch each other can't keep it going.
         private void CompareTouched(ulong version, List<ulong> removed)
         {
+            var kept = 0;
             for (var i = 0; i < _touched.Count; i++)
             {
-                CompareOrRemove(_touched[i], version, removed);
+                var id = _touched[i];
+                if (_stamps.TryGetValue(id, out var row) && row.scanned == version)
+                {
+                    _touched[kept++] = id;
+                    continue;
+                }
+
+                _touchedIds.Remove(id);
+                CompareOrRemove(id, version, removed);
             }
 
-            ClearTouched();
+            _touched.RemoveRange(kept, _touched.Count - kept);
         }
 
         private void CompareSlice(ulong version, List<ulong> removed)
@@ -186,6 +196,7 @@ namespace Artmann.Net.Replication
             _writer.StartCompare(row, version);
             _rows.Write(id, _writer);
             var isChanged = _writer.EndCompare();
+            row.scanned = version;
             if (isNew || isChanged)
             {
                 row.version = version;
@@ -206,7 +217,7 @@ namespace Artmann.Net.Replication
                 _slices[id % (ulong)_slices.Length].Add(id);
             }
 
-            if (!_compareAll)
+            if (!_isScanOfAll)
             {
                 _rows.Found(id);
             }
@@ -289,7 +300,7 @@ namespace Artmann.Net.Replication
             // No readers: the next one to join starts from a scan of everything.
             _stamps.Clear();
             ClearTouched();
-            _compareAll = true;
+            ComparesAll = true;
             foreach (var slice in _slices)
             {
                 slice.Clear();
@@ -336,7 +347,7 @@ namespace Artmann.Net.Replication
                 }
                 else
                 {
-                    _parts.Add(new RowParts.Part { name = name, start = reader.Position - bytes.Length, length = bytes.Length });
+                    _parts.Add((name, (reader.Position - bytes.Length)..reader.Position));
                 }
             }
         }

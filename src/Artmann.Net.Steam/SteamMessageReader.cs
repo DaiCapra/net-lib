@@ -12,16 +12,9 @@ namespace Artmann.Net.Steam
 
         private readonly IntPtr[] _batch = new IntPtr[BatchSize];
         private readonly byte[] _frame = new byte[MessageSplitter.DefaultLimit];
-        private readonly int _dataOffset;
-        private readonly int _sizeOffset;
-        private readonly int _connectionOffset;
-
-        public SteamMessageReader()
-        {
-            _dataOffset = (int)Marshal.OffsetOf<SteamNetworkingMessage_t>(nameof(SteamNetworkingMessage_t.m_pData));
-            _sizeOffset = (int)Marshal.OffsetOf<SteamNetworkingMessage_t>(nameof(SteamNetworkingMessage_t.m_cbSize));
-            _connectionOffset = (int)Marshal.OffsetOf<SteamNetworkingMessage_t>(nameof(SteamNetworkingMessage_t.m_conn));
-        }
+        private readonly int _dataOffset = OffsetOf(nameof(SteamNetworkingMessage_t.m_pData));
+        private readonly int _sizeOffset = OffsetOf(nameof(SteamNetworkingMessage_t.m_cbSize));
+        private readonly int _connectionOffset = OffsetOf(nameof(SteamNetworkingMessage_t.m_conn));
 
         // Everything waiting on one connection (a client's link to its host).
         public void ReadAll(HSteamNetConnection connection, SteamLink link)
@@ -73,6 +66,11 @@ namespace Artmann.Net.Steam
             }
 
             SteamNetworkingMessage_t.Release(message);
+        }
+
+        private static int OffsetOf(string field)
+        {
+            return (int)Marshal.OffsetOf<SteamNetworkingMessage_t>(field);
         }
     }
 }

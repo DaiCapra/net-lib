@@ -19,6 +19,10 @@ namespace Artmann.Net.Server
         public bool pauseWhenEmpty = true;
         public LogConfig log = new();
 
+        // Not a setting: a server on this config got to listen. The config is all that ServerProgram shares with the
+        // server the game makes. Internal, so it stays out of the file.
+        internal bool wasServerUp;
+
         // The most maxPlayers can be.
         protected virtual int PlayerLimit => 8;
 

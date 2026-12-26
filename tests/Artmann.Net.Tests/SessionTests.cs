@@ -30,6 +30,33 @@ namespace Artmann.Net.Tests
             Assert.That(game.log, Is.EqualTo(new[] { "command 1" }));
         }
 
+        // The update of this frame is written already, so the second reply waits for the next.
+        [Test]
+        public void Reply_Inside_Reply_Sent_Follows_The_Next_Update()
+        {
+            host.sendInterval = Never;
+            var client = Join();
+            client.game.log.Clear();
+            host.ReplySent += (playerId, request) =>
+            {
+                if (request == 7)
+                {
+                    game.value++;
+                    host.Reply(playerId, 8, Array.Empty<byte>());
+                }
+            };
+
+            client.session.Send(7, new byte[] { 5 });
+            Frame();
+            Assert.That(client.game.log, Is.EqualTo(new[] { "update 5", "reply 7" }));
+
+            Frame();
+            Assert.That(client.game.log, Is.EqualTo(new[] { "update 5", "reply 7", "update 6", "reply 8" }));
+
+            Frame();
+            Assert.That(client.game.log.Count, Is.EqualTo(4), "each reply goes out once");
+        }
+
         [Test]
         public void Quiet_Host_Is_Not_Silent()
         {
@@ -152,6 +179,20 @@ namespace Artmann.Net.Tests
             FramesUntil(() => client.session.State == NetClientState.Disconnected, 10);
 
             Assert.That(ends, Is.EqualTo(new[] { "OutOfSync lost" }));
+        }
+
+        [Test]
+        public void Client_Out_Of_Sync_Tells_The_Host_Why_It_Closes()
+        {
+            LoopbackTransport.CreatePair(out var hostEnd, out var clientEnd);
+            var session = new ClientSession(new CounterGame { failsUpdates = true });
+            session.Connect(clientEnd, new HelloMessage { protocol = NetProtocol.Version, name = "Client" }, "");
+            hostEnd.Send(frames.Wrap(NetMessageKind.Update, new byte[] { 1 }));
+
+            session.Update(0f);
+
+            Assert.That(session.State, Is.EqualTo(NetClientState.Disconnected));
+            Assert.That(hostEnd.RemoteCloseReason, Is.EqualTo(NetDisconnectReason.OutOfSync));
         }
 
         // The host's game loaded another world: nobody can be brought there by updates.

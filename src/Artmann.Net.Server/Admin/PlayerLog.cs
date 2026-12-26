@@ -7,7 +7,6 @@ namespace Artmann.Net.Server
         private readonly ILogger _logger;
 
         private readonly Dictionary<int, PlayerEntry> _known = new();
-        private readonly List<int> _gone = new();
 
         public PlayerLog(HostSession session, ILogger logger)
         {
@@ -29,19 +28,10 @@ namespace Artmann.Net.Server
                 }
             }
 
-            _gone.Clear();
-            foreach (var id in _known.Keys)
+            foreach (var entry in _known.Values.Where(entry => _session.FindPlayer(entry.id) == null).ToList())
             {
-                if (_session.FindPlayer(id) == null)
-                {
-                    _gone.Add(id);
-                }
-            }
-
-            foreach (var id in _gone)
-            {
-                _logger.Log(LogLevel.Info, $"{_known[id].name} left ({count} on)");
-                _known.Remove(id);
+                _logger.Log(LogLevel.Info, $"{entry.name} left ({count} on)");
+                _known.Remove(entry.id);
             }
         }
     }

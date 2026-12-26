@@ -147,16 +147,14 @@ namespace Artmann.Net.Replication.Tests
         }
 
         [Test]
-        public void Scan_Of_All_Finds_Another_World()
+        public void Join_Compares_Every_Row()
         {
             var host = Host(sweep: 0, rows: 10, out var client);
-            host.items = new Dictionary<ulong, string>();
-            for (var id = 5UL; id < 15; id++)
-            {
-                host.items[id] = "other";
-            }
+            host.items[3] = "x";
+            host.items.Remove(5);
+            host.items[20] = "new";
 
-            host.replicator.Scan(all: true);
+            host.Join(1, new SmallGame());
             host.Send(0, client);
 
             Assert.That(client.Dump(), Is.EqualTo(host.Dump()));
@@ -206,6 +204,93 @@ namespace Artmann.Net.Replication.Tests
             host.Round(client);
 
             Assert.That(client.Dump(), Is.EqualTo(host.Dump()));
+        }
+
+        [Test]
+        public void Signal_During_A_Scan_Is_Kept_For_The_Next()
+        {
+            var host = Host(sweep: 0, rows: 10, out var client);
+            host.itemTable.Found = (id, item) => host.itemTable.Signal();
+            host.items[3] = "x";
+            host.items[20] = "new";
+            host.itemTable.Touch(20);
+            host.Round(client);
+
+            host.Round(client);
+
+            Assert.That(host.itemTable.LastScanRows, Is.EqualTo(11));
+            Assert.That(client.Dump(), Is.EqualTo(host.Dump()));
+            host.Round(client);
+            Assert.That(host.itemTable.LastScanRows, Is.Zero);
+        }
+
+        // The row was compared before the new one changed it.
+        [Test]
+        public void Touch_Of_A_Row_The_Scan_Has_Passed_Is_Kept_For_The_Next()
+        {
+            var host = Host(sweep: 0, rows: 10, out var client);
+            host.itemTable.Found = (id, item) =>
+            {
+                host.items[3] = "beside 20";
+                host.itemTable.Touch(3);
+            };
+            host.items[20] = "new";
+            host.itemTable.Touch(3);
+            host.itemTable.Touch(20);
+            host.Round(client);
+            Assert.That(host.itemTable.LastScanRows, Is.EqualTo(2));
+
+            host.Round(client);
+
+            Assert.That(host.itemTable.LastScanRows, Is.EqualTo(1));
+            Assert.That(client.Dump(), Is.EqualTo(host.Dump()));
+            host.Round(client);
+            Assert.That(host.itemTable.LastScanRows, Is.Zero);
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void Change_During_A_Scan_Of_All_Is_Found_By_The_Next(bool isSignal)
+        {
+            var items = new Dictionary<ulong, string> { [1] = "a", [2] = "b" };
+            var copy = new Dictionary<ulong, string>(items);
+            var host = new Replicator();
+            var client = new Replicator();
+            MapTable<string> table = null;
+            var isDue = false;
+            table = host.AddMap("items", () => items, (item, into) =>
+            {
+                Codec.Write(item, into);
+                if (!isDue || item != "b")
+                {
+                    return;
+                }
+
+                isDue = false;
+                items[1] = "x";
+                if (isSignal)
+                {
+                    table.Signal();
+                }
+                else
+                {
+                    table.Touch(1);
+                }
+            }, Codec.Read, sweep: 0);
+            client.AddMap("items", () => copy, Codec.Write, Codec.Read);
+            client.Start(host.Join(0));
+            isDue = true;
+            table.Signal();
+            host.Scan();
+            Assert.That(isDue, Is.False);
+            Assert.That(host.Write(0), Is.Null);
+
+            host.Scan();
+            client.Apply(host.Write(0));
+
+            Assert.That(copy[1], Is.EqualTo("x"));
+            host.Scan();
+            Assert.That(table.LastScanRows, Is.Zero);
         }
 
         [Test]

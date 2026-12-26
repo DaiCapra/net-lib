@@ -29,7 +29,7 @@ namespace Artmann.Net.Server
             _setup = setup;
             _loop = loop;
             _logger = logger;
-            Admin = new ServerAdmin(game, setup, loop, () => Port);
+            Admin = new ServerAdmin(game, setup, loop, () => Port, logger);
             Channel = new AdminChannel(Admin, loop.MainThread, logger);
             Console = new ServerConsole(game, Admin, new CompletionLists(game.Session, setup.bans, setup.admins), loop.MainThread, logger);
             _emptyPause = new EmptyServerPause(game, setup.config, logger);
@@ -53,13 +53,13 @@ namespace Artmann.Net.Server
             return isStopped;
         }
 
-        // True when it stopped as asked, false when a frame broke. Throws ServerConfigException when the port can't be
-        // had.
+        // True when it stopped as asked, false when a frame broke or the save on stop failed. Throws
+        // ServerConfigException when the port can't be had.
         public bool Run()
         {
             try
             {
-                _loop.MainThread.InstallOnce();
+                _loop.MainThread.Install();
                 if (_setup.folder != null)
                 {
                     Channel.Open(_setup.id, _setup.folder);
@@ -69,20 +69,16 @@ namespace Artmann.Net.Server
                 _logger.Log(LogLevel.Info, "Type help for the commands.");
 
                 var isStopped = _loop.Run();
+                var result = isStopped ? SaveForShutdown() : CrashResult();
                 if (isStopped)
                 {
-                    Channel.Close(SaveForShutdown()
-                        ? AdminResult.Done("Saved and stopped.")
-                        : AdminResult.Refused("Stopped, but the save failed."));
-                }
-                else
-                {
-                    Channel.Close(_loop.IsCrashSaved
-                        ? AdminResult.Refused($"The server crashed. The world was saved to the '{ServerLoop.CrashSlot}' slot.")
-                        : AdminResult.Refused("The server crashed, and the world could not be saved. See the log."));
+                    // A command that ended during the save (an earlier save's write) has its answer on the
+                    // queue, and no frame comes to run it.
+                    _loop.MainThread.Pump();
                 }
 
-                return isStopped;
+                Channel.Close(result);
+                return result.ok;
             }
             finally
             {
@@ -143,6 +139,7 @@ namespace Artmann.Net.Server
             }
 
             _emptyPause.Start();
+            config.wasServerUp = true;
         }
 
         // Before the process ends: LiteNetLib's threads would keep it alive.
@@ -152,16 +149,32 @@ namespace Artmann.Net.Server
             _listener = null;
         }
 
-        private bool SaveForShutdown()
+        // Refused when the save failed: the run then ends as failed.
+        private AdminResult SaveForShutdown()
         {
             _logger.Log(LogLevel.Info, "Stopping: saving the world.");
-            if (_game.Save(null))
+            try
             {
-                return true;
+                if (_game.Save(null))
+                {
+                    return AdminResult.Done("Saved and stopped.");
+                }
+            }
+            catch (Exception e)
+            {
+                _logger.Log(LogLevel.Error, $"The save on stop failed. The last autosave is still there. {e}");
+                return AdminResult.Refused($"Stopped, but the save failed: {e.Message}");
             }
 
             _logger.Log(LogLevel.Error, "The save on stop failed. The last autosave is still there.");
-            return false;
+            return AdminResult.Refused("Stopped, but the save failed.");
+        }
+
+        private AdminResult CrashResult()
+        {
+            return AdminResult.Refused(_loop.IsCrashSaved
+                ? $"The server crashed. The world was saved to the '{ServerLoop.CrashSlot}' slot."
+                : "The server crashed, and the world could not be saved. See the log.");
         }
     }
 }

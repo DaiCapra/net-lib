@@ -3,7 +3,7 @@ using Steamworks;
 namespace Artmann.Net.Steam
 {
     // One online Steam friend, for lists of friends to invite or join.
-    public struct SteamFriend
+    public record struct SteamFriend
     {
         public ulong id;
         public string name;
@@ -122,25 +122,6 @@ namespace Artmann.Net.Steam
                 hostSteamId = hostSteamId,
                 hasPassword = hasPassword,
             };
-        }
-    }
-
-    // Friends hosting first, then running the game, then the rest; by name within each.
-    public sealed class FriendOrder : IComparer<SteamFriend>
-    {
-        public int Compare(SteamFriend a, SteamFriend b)
-        {
-            if (a.IsHosting != b.IsHosting)
-            {
-                return a.IsHosting ? -1 : 1;
-            }
-
-            if (a.isInGame != b.isInGame)
-            {
-                return a.isInGame ? -1 : 1;
-            }
-
-            return string.Compare(a.name, b.name, StringComparison.OrdinalIgnoreCase);
         }
     }
 }

@@ -14,14 +14,12 @@ namespace Artmann.Net.Steam
         private readonly SteamMessageReader _reader = new();
         private readonly Queue<ITransport> _accepted = new();
         private readonly Dictionary<uint, SteamLink> _links = new();
-        private readonly List<uint> _closed = new();
+        private readonly int _maxMessageBytes;
         private HSteamListenSocket _socket = HSteamListenSocket.Invalid;
         private HSteamNetPollGroup _pollGroup = HSteamNetPollGroup.Invalid;
 
         // Held so Steam keeps calling it.
         private Callback<SteamNetConnectionStatusChangedCallback_t>? _status;
-
-        private readonly int _maxMessageBytes;
 
         // limits: null takes the defaults.
         public SteamListener(NetLimits? limits = null)
@@ -48,29 +46,26 @@ namespace Artmann.Net.Steam
 
         public void Poll()
         {
-            ReadMessages();
-            FlushLinks();
-            ForgetClosedLinks();
-        }
+            if (_pollGroup != HSteamNetPollGroup.Invalid)
+            {
+                _reader.ReadAll(_pollGroup, _links);
+            }
 
-        private void FlushLinks()
-        {
-            foreach (var link in _links.Values)
+            foreach (var (connection, link) in _links)
             {
                 link.Flush();
+
+                // Closed by the host (kick, ban, a bad frame) or lost.
+                if (!link.IsConnected)
+                {
+                    _links.Remove(connection);
+                }
             }
         }
 
         public bool TryAccept([NotNullWhen(true)] out ITransport? link)
         {
-            if (_accepted.Count == 0)
-            {
-                link = null;
-                return false;
-            }
-
-            link = _accepted.Dequeue();
-            return true;
+            return _accepted.TryDequeue(out link);
         }
 
         public void Stop()
@@ -99,32 +94,6 @@ namespace Artmann.Net.Steam
             }
         }
 
-        private void ReadMessages()
-        {
-            if (_pollGroup != HSteamNetPollGroup.Invalid)
-            {
-                _reader.ReadAll(_pollGroup, _links);
-            }
-        }
-
-        // Links the host closed (kick, ban, a bad frame) or the player lost.
-        private void ForgetClosedLinks()
-        {
-            _closed.Clear();
-            foreach (var pair in _links)
-            {
-                if (!pair.Value.IsConnected)
-                {
-                    _closed.Add(pair.Key);
-                }
-            }
-
-            foreach (var key in _closed)
-            {
-                _links.Remove(key);
-            }
-        }
-
         private void OnStatusChanged(SteamNetConnectionStatusChangedCallback_t status)
         {
             if (!status.m_info.m_hListenSocket.Equals(_socket))
@@ -142,7 +111,7 @@ namespace Artmann.Net.Steam
                     break;
                 case ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_ClosedByPeer:
                 case ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_ProblemDetectedLocally:
-                    Lose(status.m_hConn);
+                    Lose(status.m_hConn, status.m_info.m_eEndReason);
                     break;
             }
         }
@@ -173,11 +142,11 @@ namespace Artmann.Net.Steam
         }
 
         // The next Poll forgets the link.
-        private void Lose(HSteamNetConnection connection)
+        private void Lose(HSteamNetConnection connection, int endReason)
         {
             if (_links.TryGetValue(connection.m_HSteamNetConnection, out var link))
             {
-                link.MarkDisconnected();
+                link.MarkDisconnected(endReason);
             }
 
             SteamNetworkingSockets.CloseConnection(connection, 0, null, false);

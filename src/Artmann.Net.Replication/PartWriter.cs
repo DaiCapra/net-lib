@@ -22,11 +22,11 @@ namespace Artmann.Net.Replication
         private ulong _since;
         private bool _whole;
 
+        // The open part. -1 before the first.
         private int _part;
-        private bool _isOpen;
-        private bool _hasHash;
-        private ulong _hash;
-        private bool _isKept;
+
+        // The game's own hash of the open part, if it gave one.
+        private ulong? _hash;
         private bool _found;
 
         internal PartWriter(NameTable names)
@@ -46,17 +46,10 @@ namespace Artmann.Net.Replication
         public bool Begin(string name, ulong hash, out IBufferWriter<byte> into)
         {
             Open(name);
-            _hasHash = true;
             _hash = hash;
             into = _bytes;
             ref var part = ref _row.parts[_part];
-            if (_into == null || !IsWanted(part))
-            {
-                return false;
-            }
-
-            _isKept = part.keptRound == _round && part.keptHash == hash;
-            return !_isKept;
+            return IsWanted(part) && !IsKept(part, hash);
         }
 
         // A scan begins: the bytes kept for the last one's readers go.
@@ -130,7 +123,6 @@ namespace Artmann.Net.Replication
         {
             _row = row;
             _part = -1;
-            _isOpen = false;
             _found = false;
             for (var i = 0; i < row.count; i++)
             {
@@ -149,38 +141,29 @@ namespace Artmann.Net.Replication
             }
 
             part.seen = true;
-            _isOpen = true;
-            _hasHash = false;
-            _isKept = false;
+            _hash = null;
             _bytes.ResetWrittenCount();
         }
 
         private void Close()
         {
-            if (!_isOpen)
+            if (_part < 0)
             {
                 return;
             }
 
-            _isOpen = false;
             ref var part = ref _row.parts[_part];
-            var isWritten = _into != null && IsWanted(part);
-            if (_into != null && !isWritten)
+            if (_into != null && !IsWanted(part))
             {
                 return;
             }
 
-            var hash = _hasHash ? _hash : Hasher.Hash(_bytes.WrittenSpan);
+            var hash = _hash ?? Hasher.Hash(_bytes.WrittenSpan);
             var isChanged = part.version == 0 || part.gone || part.hash != hash;
-            if (isWritten)
+            if (_into != null)
             {
                 Wire.WriteVarint(_into, (ulong)_names.IndexOf(part.name) << 1);
-                if (_hasHash && !_isKept)
-                {
-                    Keep(ref part);
-                }
-
-                Wire.WriteBlock(_into, _hasHash ? _kept.WrittenSpan.Slice(part.keptStart, part.keptLength) : _bytes.WrittenSpan);
+                Wire.WriteBlock(_into, _hash == null ? _bytes.WrittenSpan : Kept(ref part, hash));
                 _found = true;
                 _row.stale |= isChanged;
             }
@@ -193,16 +176,25 @@ namespace Artmann.Net.Replication
             }
         }
 
-        private void Keep(ref PartStamp part)
+        // The part's bytes, kept now if this is the first reader to get them.
+        private ReadOnlySpan<byte> Kept(ref PartStamp part, ulong hash)
         {
-            part.keptRound = _round;
-            part.keptHash = _hash;
-            part.keptStart = _kept.WrittenCount;
-            part.keptLength = _bytes.WrittenCount;
-            _kept.Write(_bytes.WrittenSpan);
+            if (!IsKept(part, hash))
+            {
+                part.keptRound = _round;
+                part.keptHash = hash;
+                part.keptStart = _kept.WrittenCount;
+                part.keptLength = _bytes.WrittenCount;
+                _kept.Write(_bytes.WrittenSpan);
+            }
+
+            return _kept.WrittenSpan.Slice(part.keptStart, part.keptLength);
         }
 
-        private bool IsWanted(in PartStamp part) => _whole || part.version > _since;
+        private bool IsKept(in PartStamp part, ulong hash) => part.keptRound == _round && part.keptHash == hash;
+
+        // Never while comparing.
+        private bool IsWanted(in PartStamp part) => _into != null && (_whole || part.version > _since);
 
         // Rows write their parts in the same order nearly always, so the next one is tried first.
         private int Find(string name)

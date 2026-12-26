@@ -59,15 +59,40 @@ namespace Artmann.Net.Server.Tests
             Assert.That(logger.lines, Has.Some.StartsWith("Error").And.Some.Contains("boom"));
         }
 
+        // The run ends as failed, and the log and whoever sent the 'stop' are told.
         [Test]
         public void Failed_Save_On_Stop_Is_Told()
         {
             game.canSave = false;
-            game.onFrame = server.Stop;
+            AdminResult stop = null;
+            Task cli = null;
+            game.onFrame = () => cli ??= Task.Run(() => AdminClient.Send(Id, folder, new AdminRequest { command = "stop" }, out stop));
 
-            Assert.That(server.Run(), Is.True);
+            Assert.That(server.Run(), Is.False);
 
+            Assert.That(cli.Wait(10000), Is.True);
+            Assert.That(stop.ok, Is.False);
+            Assert.That(stop.message, Is.EqualTo("Stopped, but the save failed."));
             Assert.That(logger.lines, Has.Some.StartsWith("Error The save on stop failed."));
+        }
+
+        // The same as a save that failed, with the reason.
+        [Test]
+        public void Thrown_Save_On_Stop_Is_Told()
+        {
+            game.onSave = () => throw new IOException("disk full");
+            AdminResult stop = null;
+            Task cli = null;
+            game.onFrame = () => cli ??= Task.Run(() => AdminClient.Send(Id, folder, new AdminRequest { command = "stop" }, out stop));
+
+            Assert.That(server.Run(), Is.False);
+
+            Assert.That(cli.Wait(10000), Is.True);
+            Assert.That(stop.ok, Is.False);
+            Assert.That(stop.message, Is.EqualTo("Stopped, but the save failed: disk full"));
+            Assert.That(logger.lines, Has.Some.StartsWith("Error The save on stop failed.").And.Some.Contains("disk full"));
+            Assert.That(game.log, Has.None.Contains(ServerLoop.CrashSlot));
+            Assert.That(server.Port, Is.Zero);
         }
 
         [Test]

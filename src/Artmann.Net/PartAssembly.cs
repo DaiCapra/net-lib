@@ -1,8 +1,6 @@
-using System;
-
 namespace Artmann.Net
 {
-    // Puts a snapshot sent in parts back together: a join, or a handover.
+    // Takes a snapshot apart to send, and puts its parts back together.
     public class PartAssembly
     {
         public const int MaxBytes = 512 * 1024 * 1024;
@@ -20,11 +18,22 @@ namespace Artmann.Net
         public int Total { get; private set; }
         public bool IsComplete { get; private set; }
 
+        // At least one part, also of an empty snapshot.
+        public static IEnumerable<SnapshotPartMessage> Split(byte[] snapshot, int partBytes)
+        {
+            var count = Math.Max(1, (int)(((long)snapshot.Length + partBytes - 1) / partBytes));
+            for (var index = 0; index < count; index++)
+            {
+                var start = index * partBytes;
+                var end = start + Math.Min(partBytes, snapshot.Length - start);
+                yield return new SnapshotPartMessage { index = index, count = count, totalBytes = snapshot.Length, bytes = snapshot[start..end] };
+            }
+        }
+
         // False when the part is invalid; the assembly is cleared then.
         public bool Add(SnapshotPartMessage part)
         {
-            var isValid = IsValidPart(part);
-            if (!isValid)
+            if (!IsValidPart(part))
             {
                 Clear();
                 return false;
@@ -32,7 +41,9 @@ namespace Artmann.Net
 
             if (part.index == 0)
             {
-                Start(part.totalBytes);
+                Clear();
+                Bytes = new byte[part.totalBytes];
+                Total = part.totalBytes;
             }
 
             Buffer.BlockCopy(part.bytes, 0, Bytes, Received, part.bytes.Length);
@@ -60,25 +71,11 @@ namespace Artmann.Net
 
             if (part.index == 0)
             {
-                return IsValidTotal(part.totalBytes) && part.bytes.Length <= part.totalBytes;
+                return part.totalBytes <= _maxBytes && part.bytes.Length <= part.totalBytes;
             }
 
             var isInOrder = Bytes != null && !IsComplete && part.index == _parts;
             return isInOrder && Received + part.bytes.Length <= Total;
-        }
-
-        private bool IsValidTotal(int totalBytes)
-        {
-            return totalBytes >= 0 && totalBytes <= _maxBytes;
-        }
-
-        private void Start(int totalBytes)
-        {
-            Bytes = new byte[totalBytes];
-            Total = totalBytes;
-            Received = 0;
-            IsComplete = false;
-            _parts = 0;
         }
     }
 }

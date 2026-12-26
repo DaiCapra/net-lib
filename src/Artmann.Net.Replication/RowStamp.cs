@@ -5,6 +5,9 @@ namespace Artmann.Net.Replication
     {
         public ulong version;
 
+        // The version of the last scan that compared the row.
+        public ulong scanned;
+
         // The row was sent with other content than the last scan saw, so the next one counts every
         // part as changed. Else a part that goes back to what the scan saw would never be sent again.
         public bool stale;

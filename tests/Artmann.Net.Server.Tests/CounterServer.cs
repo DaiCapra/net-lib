@@ -18,6 +18,10 @@ namespace Artmann.Net.Server.Tests
         public bool isPaused;
         public bool canSave = true;
 
+        // Before a command or a save, for one that throws.
+        public Action onExecute = () => { };
+        public Action onSave = () => { };
+
         // What 'save' waits for.
         public TaskCompletionSource<bool> write = new();
 
@@ -60,12 +64,14 @@ namespace Artmann.Net.Server.Tests
         public bool Save(string slot)
         {
             log.Add($"save {slot ?? "on stop"}");
+            onSave();
             return canSave;
         }
 
         public AdminResult Execute(string command, string argument)
         {
             log.Add($"{command} {argument}".Trim());
+            onExecute();
             var result = AdminResult.Done($"Did {command}.");
             if (command == "save")
             {

@@ -32,6 +32,17 @@ namespace Artmann.Net.Replication
             return 0;
         }
 
+        // Fails, with null, on an index that names doesn't have.
+        public string ReadName(NameTable names)
+        {
+            if (!names.TryGet(ReadVarint(), out var name))
+            {
+                Failed = true;
+            }
+
+            return name;
+        }
+
         public ReadOnlySpan<byte> ReadBlock() => ReadBytes(ReadVarint());
 
         public ReadOnlySpan<byte> ReadBytes(ulong length)

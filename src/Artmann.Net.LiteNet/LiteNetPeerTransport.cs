@@ -18,7 +18,7 @@ namespace Artmann.Net.LiteNet
         }
 
         public bool IsConnected => !_disconnected;
-        public NetDisconnectReason RemoteCloseReason => NetDisconnectReason.Unknown;
+        public NetDisconnectReason RemoteCloseReason { get; private set; }
 
         public string Address => _peer.Address.ToString();
 
@@ -69,9 +69,16 @@ namespace Artmann.Net.LiteNet
             }
         }
 
-        internal void MarkDisconnected()
+        // The far end's reason counts only if it closed first.
+        internal void MarkDisconnected(NetDisconnectReason reason)
         {
+            if (_disconnected)
+            {
+                return;
+            }
+
             _disconnected = true;
+            RemoteCloseReason = reason;
         }
     }
 }

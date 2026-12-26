@@ -1,4 +1,3 @@
-using System;
 using MessagePack;
 using MessagePack.Resolvers;
 
@@ -55,14 +54,7 @@ namespace Artmann.Net
 
         public byte[] BodyOf(byte[] frame)
         {
-            if (frame.Length == 0)
-            {
-                return Array.Empty<byte>();
-            }
-
-            var body = new byte[frame.Length - 1];
-            Buffer.BlockCopy(frame, 1, body, 0, body.Length);
-            return body;
+            return frame.Length == 0 ? frame : frame[1..];
         }
 
         public T Decode<T>(byte[] frame)

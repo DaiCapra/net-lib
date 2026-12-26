@@ -102,6 +102,49 @@ namespace Artmann.Net.Server.Tests
         }
 
         [Test]
+        public void Promoting_Again_Is_One_Write()
+        {
+            Join();
+            Admin.Execute("promote", "Client");
+            var oldKey = setup.admins.Keys.Single();
+            var renames = new List<string>();
+            var end = new ManualResetEventSlim();
+            using var watcher = new FileSystemWatcher(folder);
+            watcher.Renamed += (_, change) => renames.Add(change.Name);
+            watcher.Created += (_, change) =>
+            {
+                if (change.Name == "end")
+                {
+                    end.Set();
+                }
+            };
+            watcher.EnableRaisingEvents = true;
+
+            Assert.That(Admin.Execute("promote", "Client").ok, Is.True);
+
+            // Changes are told in order, so after this one every write has been.
+            File.WriteAllText(Path.Combine(folder, "end"), "");
+            Assert.That(end.Wait(10000), Is.True);
+            Assert.That(renames, Is.EqualTo(new[] { AdminFile.FileName }));
+            Assert.That(AdminFile.Load(folder).Keys.Single(), Is.EqualTo(setup.admins.Keys.Single()).And.Not.EqualTo(oldKey));
+        }
+
+        [Test]
+        public void Failed_Write_Of_A_Second_Promotion_Keeps_The_First()
+        {
+            Join();
+            Admin.Execute("promote", "Client");
+            var key = setup.admins.Keys.Single();
+
+            // A folder where the new file is written first: the write fails, the old file stays.
+            Directory.CreateDirectory(Path.Combine(folder, AdminFile.FileName + ".tmp"));
+            Assert.That(Admin.Execute("promote", "Client").ok, Is.False);
+
+            Assert.That(setup.admins.Keys.Single(), Is.EqualTo(key));
+            Assert.That(AdminFile.Load(folder).Keys.Single(), Is.EqualTo(key));
+        }
+
+        [Test]
         public void Demoted_Player_Loses_Admin_Now_And_Later()
         {
             var client = Join();
@@ -151,6 +194,24 @@ namespace Artmann.Net.Server.Tests
             Frames(() => other.State == NetClientState.Disconnected);
 
             Assert.That(game.Session.Players.Select(player => player.id), Is.EqualTo(new[] { admin.PlayerId }));
+        }
+
+        [Test]
+        public void Thrown_Command_Keeps_The_Admin_Connected()
+        {
+            var admin = Join("Admin");
+            admin.LoginAdmin(AdminPassword);
+            Frames(() => admin.IsAdmin);
+            game.onExecute = () => throw new InvalidOperationException("boom");
+            string answer = null;
+            admin.AdminReplied += (ok, message) => answer = $"{ok} {message}";
+
+            admin.SendAdminCommand("mode", "Up");
+            Frames(() => answer != null || admin.State == NetClientState.Disconnected);
+
+            Assert.That(answer, Is.EqualTo("False 'mode' failed: boom"));
+            Assert.That(game.Session.Players, Has.Count.EqualTo(1));
+            Assert.That(logger.lines.Where(line => line.StartsWith("Error")).ToList(), Has.Count.EqualTo(1).And.Some.Contains("boom"));
         }
 
         [TestCase("stop", false)]

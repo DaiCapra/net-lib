@@ -13,13 +13,18 @@ namespace Artmann.Net.Tests
         private readonly List<Client> _clients = new();
 
         protected virtual string Password => null;
+        protected virtual string AdminPassword => "";
+        protected virtual INetAdmin Admin => null;
+
+        // The host's.
+        protected virtual ILogger Logger => null;
 
         [SetUp]
         public void Listen()
         {
             _clients.Clear();
             game = new CounterGame();
-            host = new HostSession(game) { sendInterval = 0f };
+            host = new HostSession(game, Logger) { sendInterval = 0f };
             game.host = host;
             Listen(new NetLimits());
         }
@@ -27,7 +32,10 @@ namespace Artmann.Net.Tests
         protected void Listen(NetLimits limits)
         {
             listener = StartListener();
-            host.Listen(listener, new NetHostSettings { hostName = "Host", password = Password, limits = limits });
+            host.Listen(listener, new NetHostSettings
+            {
+                hostName = "Host", maxPlayers = 8, password = Password, limits = limits, admin = Admin, adminPassword = AdminPassword,
+            });
         }
 
         [TearDown]
@@ -106,6 +114,21 @@ namespace Artmann.Net.Tests
         protected HelloMessage Hello(string name, byte[] proof = null)
         {
             return new HelloMessage { protocol = NetProtocol.Version, name = name, proof = proof, fingerprint = game.Fingerprint() };
+        }
+
+        // The frames of this kind waiting on the link; the others are dropped.
+        protected List<byte[]> Received(ITransport link, NetMessageKind kind)
+        {
+            var received = new List<byte[]>();
+            while (link.TryReceive(out var frame))
+            {
+                if (frames.KindOf(frame) == kind)
+                {
+                    received.Add(frame);
+                }
+            }
+
+            return received;
         }
 
         protected class Client

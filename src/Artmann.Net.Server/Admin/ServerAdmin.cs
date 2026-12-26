@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Text;
 using System.Text.Json.Nodes;
 
 namespace Artmann.Net.Server
@@ -15,6 +14,7 @@ namespace Artmann.Net.Server
         private readonly ServerSetup _setup;
         private readonly ServerLoop _loop;
         private readonly Func<int> _port;
+        private readonly ILogger _logger;
 
         private readonly PasswordProof _passwordProof = new();
         // The key each player on now was promoted with this run, so demote removes theirs only.
@@ -22,13 +22,14 @@ namespace Artmann.Net.Server
         private readonly Stopwatch _uptime = Stopwatch.StartNew();
 
         // The port is asked for on each 'status': the server listens later.
-        public ServerAdmin(IServerGame game, ServerSetup setup, ServerLoop loop, Func<int> port)
+        public ServerAdmin(IServerGame game, ServerSetup setup, ServerLoop loop, Func<int> port, ILogger logger)
         {
             _game = game;
             _session = game.Session;
             _setup = setup;
             _loop = loop;
             _port = port;
+            _logger = logger;
             Commands = new AdminCommands(setup.commands);
         }
 
@@ -36,31 +37,70 @@ namespace Artmann.Net.Server
 
         public IReadOnlyList<byte[]> Keys => _setup.admins.Keys;
 
+        public bool IsStopping => _loop.IsStopping;
+
+        // A command that throws is refused: whoever sent it hears why, and the server runs on.
         public AdminResult Execute(string command, string? argument)
         {
+            // What a command changed now would not be in the save.
+            if (IsStopping && command != AdminCommands.Stop)
+            {
+                return AdminResult.Refused("The server is stopping.");
+            }
+
+            try
+            {
+                var result = Dispatch(command, argument);
+                if (result.end != null)
+                {
+                    result.end = EndOf(command, result.end);
+                }
+
+                return result;
+            }
+            catch (Exception e)
+            {
+                return Failed(command, e);
+            }
+        }
+
+        private async Task<AdminResult> EndOf(string command, Task<AdminResult> end)
+        {
+            try
+            {
+                return await end;
+            }
+            catch (Exception e)
+            {
+                return Failed(command, e);
+            }
+        }
+
+        private AdminResult Failed(string command, Exception e)
+        {
+            _logger.Log(LogLevel.Error, $"The command '{command}' failed: {e}");
+            return AdminResult.Refused($"'{command}' failed: {e.Message}");
+        }
+
+        private AdminResult Dispatch(string command, string? argument)
+        {
+            var who = argument ?? "";
             return command switch
             {
                 "status" => Status(),
                 "players" => Players(),
-                "kick" => Kick(argument ?? ""),
-                "ban" => Ban(argument ?? ""),
-                "unban" => Unban(argument ?? ""),
-                "promote" => Promote(argument ?? ""),
-                "demote" => Demote(argument ?? ""),
+                "kick" => OnPlayer(who, Kick),
+                "ban" => ChangeFile(command, () => OnPlayer(who, Ban)),
+                "unban" => ChangeFile(command, () => Unban(who)),
+                "promote" => ChangeFile(command, () => OnPlayer(who, Promote)),
+                "demote" => ChangeFile(command, () => Demote(who)),
                 "admins" => Admins(),
                 AdminCommands.Stop => Stop(),
-                _ => ExecuteInGame(command, argument),
+                _ => Commands.Find(command) != null ? _game.Execute(command, argument) : AdminResult.Refused($"Unknown command '{command}'."),
             };
         }
 
-        private AdminResult ExecuteInGame(string command, string? argument)
-        {
-            return Commands.Find(command) != null
-                ? _game.Execute(command, argument)
-                : AdminResult.Refused($"Unknown command '{command}'.");
-        }
-
-        // A logged-in player in the game. Pausing needs no admin.
+        // A logged-in player in the game.
         public NetAdminReply Run(int playerId, string command, string argument)
         {
             var isAllowed = Commands.Find(command)?.isInGame == true;
@@ -92,85 +132,39 @@ namespace Artmann.Net.Server
 
         private AdminResult Players()
         {
-            var players = new List<PlayerEntry>();
-            var text = new StringBuilder();
-            foreach (var player in _session.Players)
-            {
-                var entry = PlayerEntry.Of(player, _session.AddressOf(player.id));
-                players.Add(entry);
-                text.AppendLine($"{entry.id} {entry.name} ({entry.address})");
-            }
-
-            return AdminResult.Done(players.Count == 0 ? "Nobody is on." : text.ToString().TrimEnd(), players);
+            var players = _session.Players.Select(player => PlayerEntry.Of(player, _session.AddressOf(player.id))).ToList();
+            var lines = players.Select(entry => $"{entry.id} {entry.name} ({entry.address})");
+            return AdminResult.Done(players.Count == 0 ? "Nobody is on." : string.Join(Environment.NewLine, lines), players);
         }
 
-        private AdminResult Kick(string who)
+        private AdminResult Kick(NetPlayer player)
         {
-            var player = Find(who);
-            if (player == null)
-            {
-                return NoSuchPlayer(who);
-            }
-
             _session.Kick(player.id);
             return AdminResult.Done($"Kicked {player.name}.");
         }
 
-        private AdminResult Ban(string who)
+        private AdminResult Ban(NetPlayer player)
         {
-            var player = Find(who);
-            if (player == null)
-            {
-                return NoSuchPlayer(who);
-            }
-
             var address = _session.AddressOf(player.id);
-            try
-            {
-                _session.Ban(player.id);
-            }
-            catch (Exception e) when (IsFileError(e))
-            {
-                return FileRefused("ban", e);
-            }
-
+            _session.Ban(player.id);
             return AdminResult.Done($"Banned {player.name} ({address}).");
         }
 
         private AdminResult Unban(string address)
         {
-            try
-            {
-                return _setup.bans.Unban(address) ? AdminResult.Done($"Unbanned {address}.") : AdminResult.Refused($"{address} is not banned.");
-            }
-            catch (Exception e) when (IsFileError(e))
-            {
-                return FileRefused("unban", e);
-            }
+            return _setup.bans.Unban(address) ? AdminResult.Done($"Unbanned {address}.") : AdminResult.Refused($"{address} is not banned.");
         }
 
-        private AdminResult Promote(string who)
+        private AdminResult Promote(NetPlayer player)
         {
-            var player = Find(who);
-            if (player == null)
-            {
-                return NoSuchPlayer(who);
-            }
-
             var key = _passwordProof.NewAdminKey();
-            try
+            if (_promotedKeys.TryGetValue(player.id, out var oldKey))
             {
-                // The old key goes with the new one's write: a failure keeps the old entry.
-                if (_promotedKeys.TryGetValue(player.id, out var oldKey))
-                {
-                    _setup.admins.RemoveKey(oldKey);
-                }
-
-                _setup.admins.Add(player.name, key);
+                _setup.admins.Replace(oldKey, player.name, key);
             }
-            catch (Exception e) when (IsFileError(e))
+            else
             {
-                return FileRefused("promote", e);
+                _setup.admins.Add(player.name, key);
             }
 
             _promotedKeys[player.id] = key;
@@ -182,67 +176,34 @@ namespace Artmann.Net.Server
         // A player on now loses only their own key and admin; names aren't unique.
         private AdminResult Demote(string who)
         {
-            try
-            {
-                return DemoteNow(who);
-            }
-            catch (Exception e) when (IsFileError(e))
-            {
-                return FileRefused("demote", e);
-            }
-        }
-
-        private AdminResult DemoteNow(string who)
-        {
             var player = Find(who);
             var name = player?.name ?? who;
-            var removed = 0;
-            var revoked = false;
-            if (player != null)
+            bool isDemoted;
+            if (player != null && _promotedKeys.TryGetValue(player.id, out var key) && _setup.admins.RemoveKey(key))
             {
-                if (_promotedKeys.TryGetValue(player.id, out var key) && _setup.admins.RemoveKey(key))
-                {
-                    _promotedKeys.Remove(player.id);
-                    removed++;
-                }
-                else
-                {
-                    // Promoted in an earlier session: only the name tells which entry.
-                    removed += _setup.admins.Remove(name);
-                }
-
-                if (player.isAdmin)
-                {
-                    _session.RevokeAdmin(player.id);
-                    revoked = true;
-                }
+                _promotedKeys.Remove(player.id);
+                isDemoted = true;
             }
             else
             {
-                removed += _setup.admins.Remove(name);
-                foreach (var other in _session.Players)
-                {
-                    if (other.isAdmin && string.Equals(other.name, name, StringComparison.OrdinalIgnoreCase))
-                    {
-                        _session.RevokeAdmin(other.id);
-                        revoked = true;
-                    }
-                }
+                // Not on, or promoted in an earlier session: only the name tells which entry.
+                isDemoted = _setup.admins.Remove(name);
             }
 
-            return removed > 0 || revoked
+            if (player?.isAdmin == true)
+            {
+                _session.RevokeAdmin(player.id);
+                isDemoted = true;
+            }
+
+            return isDemoted
                 ? AdminResult.Done($"{name} is no longer admin.")
                 : AdminResult.Refused($"'{who}' is not an admin. 'admins' lists them.");
         }
 
         private AdminResult Admins()
         {
-            var names = new List<string>();
-            foreach (var entry in _setup.admins.Admins)
-            {
-                names.Add(entry.name);
-            }
-
+            var names = _setup.admins.Admins.Select(entry => entry.name).ToList();
             return AdminResult.Done(names.Count == 0 ? "Nobody is promoted." : string.Join(", ", names), names);
         }
 
@@ -253,40 +214,30 @@ namespace Artmann.Net.Server
             return AdminResult.Done("Stopping.");
         }
 
+        private AdminResult OnPlayer(string who, Func<NetPlayer, AdminResult> run)
+        {
+            var player = Find(who);
+            return player != null ? run(player) : AdminResult.Refused($"No player '{who}'. 'players' lists who is on.");
+        }
+
         // By id, or by name when no id matches.
-        private NetPlayer Find(string who)
+        private NetPlayer? Find(string who)
         {
             var player = int.TryParse(who, out var id) ? _session.FindPlayer(id) : null;
-            if (player != null)
+            return player ?? _session.Players.FirstOrDefault(other => string.Equals(other.name, who, StringComparison.OrdinalIgnoreCase));
+        }
+
+        // For the commands that write bans.json or admins.json. A write that failed was rolled back.
+        private static AdminResult ChangeFile(string command, Func<AdminResult> run)
+        {
+            try
             {
-                return player;
+                return run();
             }
-
-            foreach (var other in _session.Players)
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
-                if (string.Equals(other.name, who, StringComparison.OrdinalIgnoreCase))
-                {
-                    return other;
-                }
+                return AdminResult.Refused($"Could not {command}: the file can't be written ({e.Message}).");
             }
-
-            return null;
-        }
-
-        private static bool IsFileError(Exception e)
-        {
-            return e is IOException or UnauthorizedAccessException;
-        }
-
-        // The file write failed and the change was rolled back.
-        private static AdminResult FileRefused(string command, Exception e)
-        {
-            return AdminResult.Refused($"Could not {command}: the file can't be written ({e.Message}).");
-        }
-
-        private static AdminResult NoSuchPlayer(string who)
-        {
-            return AdminResult.Refused($"No player '{who}'. 'players' lists who is on.");
         }
     }
 }

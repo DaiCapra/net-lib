@@ -3,7 +3,7 @@ namespace Artmann.Net.Replication
     // A value declared with AddValue.
     public class ReplicatedValue
     {
-        private bool _isSignaled = true;
+        private bool _isSignaled;
 
         internal ReplicatedValue()
         {

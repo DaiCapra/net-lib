@@ -4,7 +4,7 @@ using Artmann.Net.Tests;
 namespace Artmann.Net.Server.Tests
 {
     // A server of the counter game over UDP on localhost, with a data folder and clients of its own.
-    public abstract class ServerTestBase
+    public abstract class ServerTestBase : FolderTestBase
     {
         protected const string Id = "counter";
         protected const string Password = "secret";
@@ -16,13 +16,10 @@ namespace Artmann.Net.Server.Tests
         protected ServerSetup setup;
         protected ServerLoop loop;
         protected ListLogger logger;
-        protected string folder;
 
         [SetUp]
         public void MakeServer()
         {
-            folder = Path.Combine(Path.GetTempPath(), "net-server-tests", Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(folder);
             game = new CounterServer();
             logger = new ListLogger();
             setup = new ServerSetup
@@ -51,7 +48,6 @@ namespace Artmann.Net.Server.Tests
             server.StopListening();
             server.Dispose();
             loop.MainThread.Dispose();
-            Directory.Delete(folder, recursive: true);
         }
 
         protected ClientSession Join(string name = "Client")

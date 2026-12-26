@@ -33,14 +33,9 @@ namespace Artmann.Net.Server
         public static AdminFile Load(string folder)
         {
             var path = Path.Combine(folder, FileName);
-            if (!File.Exists(path))
-            {
-                return new AdminFile(path, new Contents());
-            }
-
             try
             {
-                var contents = JsonFiles.Read<Contents>(path) ?? new Contents();
+                var contents = (File.Exists(path) ? JsonFiles.Read<Contents>(path) : null) ?? new Contents();
                 contents.admins ??= new List<AdminEntry>();
                 if (contents.admins.Contains(null))
                 {
@@ -58,10 +53,16 @@ namespace Artmann.Net.Server
         // name keeps their entry.
         public void Add(string name, byte[] key)
         {
-            var text = Convert.ToBase64String(key);
+            Replace(key, name, key);
+        }
+
+        // Takes the old key's entry out and adds the new one in one write, so a failed write keeps the old one.
+        public void Replace(byte[] oldKey, string name, byte[] key)
+        {
+            var oldText = Convert.ToBase64String(oldKey);
             var before = new List<AdminEntry>(_contents.admins);
-            _contents.admins.RemoveAll(entry => entry.key == text);
-            _contents.admins.Add(new AdminEntry { name = name, key = text });
+            _contents.admins.RemoveAll(entry => entry.key == oldText);
+            _contents.admins.Add(new AdminEntry { name = name, key = Convert.ToBase64String(key) });
             Changed(before);
         }
 
@@ -69,42 +70,25 @@ namespace Artmann.Net.Server
         public bool RemoveKey(byte[] key)
         {
             var text = Convert.ToBase64String(key);
+            return Remove(entry => entry.key == text);
+        }
+
+        // Every entry with that name. False when there is none.
+        public bool Remove(string name)
+        {
+            return Remove(entry => string.Equals(entry.name, name, StringComparison.OrdinalIgnoreCase));
+        }
+
+        private bool Remove(Predicate<AdminEntry> match)
+        {
             var before = new List<AdminEntry>(_contents.admins);
-            if (_contents.admins.RemoveAll(entry => entry.key == text) == 0)
+            if (_contents.admins.RemoveAll(match) == 0)
             {
                 return false;
             }
 
             Changed(before);
             return true;
-        }
-
-        // How many entries had that name.
-        public int Remove(string name)
-        {
-            var before = new List<AdminEntry>(_contents.admins);
-            var removed = RemoveAll(name);
-            if (removed > 0)
-            {
-                Changed(before);
-            }
-
-            return removed;
-        }
-
-        private int RemoveAll(string name)
-        {
-            var removed = 0;
-            for (var i = _contents.admins.Count - 1; i >= 0; i--)
-            {
-                if (string.Equals(_contents.admins[i].name, name, StringComparison.OrdinalIgnoreCase))
-                {
-                    _contents.admins.RemoveAt(i);
-                    removed++;
-                }
-            }
-
-            return removed;
         }
 
         // A failed write puts the entries back, so memory and file agree; the error goes on.
@@ -119,8 +103,7 @@ namespace Artmann.Net.Server
             }
             catch (Exception)
             {
-                _contents.admins.Clear();
-                _contents.admins.AddRange(before);
+                _contents.admins = before;
                 throw;
             }
             finally

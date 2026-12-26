@@ -1,0 +1,183 @@
+namespace Artmann.Net.Tests
+{
+    // A client asks for a challenge, then answers it with a typed password or a key it kept. The latest
+    // login asked for is the one that is answered.
+    public class AdminLoginTests : SessionTestBase
+    {
+        private static readonly byte[] KnownKey = { 1, 2, 3, 4 };
+        private static readonly byte[] UnknownKey = { 9, 9, 9, 9 };
+
+        protected override string AdminPassword => "boss";
+        protected override INetAdmin Admin => new KeyAdmin();
+
+        [Test]
+        public void Password_Replaces_A_Key_Still_Waiting_For_The_Challenge()
+        {
+            var client = Join();
+            var answers = Answers(client);
+
+            client.session.LoginAdminKey(UnknownKey);
+            client.session.LoginAdmin(AdminPassword);
+            Frames(5);
+
+            Assert.That(answers, Is.EqualTo(new[] { "password True" }));
+        }
+
+        [Test]
+        public void Key_Replaces_A_Password_Still_Waiting_For_The_Challenge()
+        {
+            var client = Join();
+            var answers = Answers(client);
+
+            client.session.LoginAdmin("nope");
+            client.session.LoginAdminKey(KnownKey);
+            Frames(5);
+
+            Assert.That(answers, Is.EqualTo(new[] { "key True" }));
+        }
+
+        // The wrong one never goes out, so it starts no cooldown.
+        [Test]
+        public void Password_Typed_Again_Replaces_The_First()
+        {
+            var client = Join();
+            var answers = Answers(client);
+
+            client.session.LoginAdmin("nope");
+            client.session.LoginAdmin(AdminPassword);
+            Frames(5);
+
+            Assert.That(answers, Is.EqualTo(new[] { "password True" }));
+        }
+
+        // The key's proof is on its way: the password asks for a challenge of its own.
+        [Test]
+        public void Password_After_The_Key_Was_Sent_Is_Answered_Too()
+        {
+            var client = Join();
+            var answers = Answers(client);
+
+            client.session.LoginAdminKey(KnownKey);
+            Frame();
+            Assert.That(answers, Is.Empty);
+            client.session.LoginAdmin(AdminPassword);
+            Frames(5);
+
+            Assert.That(answers, Is.EqualTo(new[] { "key True", "password True" }));
+        }
+
+        // The host reads nothing but a hello until it has one.
+        [Test]
+        public void Login_Before_The_Hello_Waits_For_It()
+        {
+            var client = Connect();
+            var answers = Answers(client);
+
+            client.session.LoginAdminKey(UnknownKey);
+            client.session.LoginAdmin(AdminPassword);
+            FramesUntil(() => client.session.State == NetClientState.Ready);
+            Assert.That(client.session.LoadWorld(), Is.True);
+            Frames(5);
+
+            Assert.That(answers, Is.EqualTo(new[] { "password True" }));
+        }
+
+        // A kept key the host no longer takes is no guess at the password.
+        [Test]
+        public void Password_After_A_Refused_Key_Is_Accepted()
+        {
+            var client = Join();
+            var answers = Answers(client);
+
+            client.session.LoginAdminKey(UnknownKey);
+            Frames(5);
+            client.session.LoginAdmin(AdminPassword);
+            Frames(5);
+
+            Assert.That(answers, Is.EqualTo(new[] { "key False", "password True" }));
+        }
+
+        [Test]
+        public void Right_Password_After_A_Wrong_One_Waits_For_The_Cooldown()
+        {
+            var client = Join();
+            var answers = Answers(client);
+
+            client.session.LoginAdmin("nope");
+            Frames(5);
+            client.session.LoginAdmin(AdminPassword);
+            Frames(5);
+
+            Assert.That(answers, Is.EqualTo(new[] { "password False", "password False" }));
+        }
+
+        // The host's own message comes first, and is not the login's answer.
+        [TestCase(true, "none True")]
+        [TestCase(false, "none False")]
+        public void Promotion_Or_Demotion_During_A_Login_Leaves_The_Login_Its_Answer(bool promotes, string first)
+        {
+            var client = Join();
+            var answers = Answers(client);
+            client.session.LoginAdmin(AdminPassword);
+            Frame();
+
+            if (promotes)
+            {
+                host.GrantAdmin(client.session.PlayerId, KnownKey);
+            }
+            else
+            {
+                host.RevokeAdmin(client.session.PlayerId);
+            }
+
+            Frames(5);
+
+            Assert.That(answers, Is.EqualTo(new[] { first, "password True" }));
+        }
+
+        // Else every guess at the password could be called a key, and never wait.
+        [TestCase(true, false)]
+        [TestCase(false, true)]
+        public void Password_Proof_Counts_Only_As_A_Password(bool isSentAsKey, bool isAdmin)
+        {
+            var proof = new PasswordProof();
+            var link = OpenLink();
+            Frame();
+            link.Send(frames.EncodePlain(NetMessageKind.Hello, Hello("Guesser")));
+            Frames(2);
+            link.Send(frames.EncodePlain(NetMessageKind.AdminChallengeRequest, 0));
+            Frames(2);
+            var challenge = frames.Decode<ChallengeMessage>(Received(link, NetMessageKind.AdminChallenge).Single());
+
+            var key = proof.AdminKeyOf(AdminPassword, challenge.salt);
+            var login = new AdminLoginMessage { proof = proof.ProofOf(key, challenge.nonce), isKey = isSentAsKey };
+            link.Send(frames.EncodePlain(NetMessageKind.AdminLogin, login));
+            Frames(2);
+
+            var answer = frames.Decode<AdminStateMessage>(Received(link, NetMessageKind.AdminState).Single());
+            Assert.That(answer.isAdmin, Is.EqualTo(isAdmin));
+            Assert.That(answer.isLoginAnswer, Is.True);
+        }
+
+        private static List<string> Answers(Client client)
+        {
+            var answers = new List<string>();
+            client.session.AdminChanged += state =>
+            {
+                var login = state.isKeyLogin ? "key" : state.isPasswordLogin ? "password" : "none";
+                answers.Add($"{login} {state.isAdmin}");
+            };
+            return answers;
+        }
+
+        private class KeyAdmin : INetAdmin
+        {
+            public IReadOnlyList<byte[]> Keys => new[] { KnownKey };
+
+            public NetAdminReply Run(int playerId, string command, string argument)
+            {
+                return default;
+            }
+        }
+    }
+}

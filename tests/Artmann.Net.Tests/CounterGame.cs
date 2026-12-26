@@ -9,7 +9,11 @@ namespace Artmann.Net.Tests
         public HostSession host;
         public readonly List<string> log = new();
 
-        // Client: what OnUpdate does with the next updates.
+        // Told the name of each call from the session before it runs, so a test can do something in the middle of one.
+        public Action<string> called = _ => { };
+
+        // Client: what OnSnapshot and OnUpdate do next.
+        public bool failsSnapshots;
         public bool failsUpdates;
         public bool throwsOnUpdates;
 
@@ -30,12 +34,14 @@ namespace Artmann.Net.Tests
         // The others got their update just before, so the stream stands at the number now.
         public byte[] WriteSnapshot(int playerId)
         {
+            called(nameof(WriteSnapshot));
             _sent = value;
             return BitConverter.GetBytes(value);
         }
 
         public byte[] WriteUpdate(int playerId)
         {
+            called(nameof(WriteUpdate));
             if (!_hasUpdate)
             {
                 _update = value == _sent ? null : BitConverter.GetBytes(value);
@@ -48,6 +54,7 @@ namespace Artmann.Net.Tests
 
         public void OnCommand(int playerId, uint request, byte[] command)
         {
+            called(nameof(OnCommand));
             value += command[0];
             log.Add($"command {playerId}");
             host.Reply(playerId, request, Array.Empty<byte>());
@@ -55,11 +62,18 @@ namespace Artmann.Net.Tests
 
         public void OnMessage(int playerId, byte[] message)
         {
+            called(nameof(OnMessage));
             log.Add($"message {playerId}:{message[0]}");
         }
 
         public bool OnSnapshot(byte[] snapshot)
         {
+            called(nameof(OnSnapshot));
+            if (failsSnapshots)
+            {
+                return false;
+            }
+
             value = BitConverter.ToInt32(snapshot);
             log.Add($"snapshot {value}");
             return true;
@@ -67,6 +81,7 @@ namespace Artmann.Net.Tests
 
         public bool OnUpdate(byte[] update)
         {
+            called(nameof(OnUpdate));
             if (throwsOnUpdates)
             {
                 throw new InvalidOperationException("No such row.");
@@ -84,11 +99,13 @@ namespace Artmann.Net.Tests
 
         public void OnReply(uint request, byte[] reply)
         {
+            called(nameof(OnReply));
             log.Add($"reply {request}");
         }
 
         public void OnMessage(byte[] message)
         {
+            called(nameof(OnMessage));
             log.Add($"message {message[0]}");
         }
     }

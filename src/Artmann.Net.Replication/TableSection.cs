@@ -8,7 +8,6 @@ namespace Artmann.Net.Replication
     {
         private readonly ITable _table;
         private readonly int _rowsPerUpdate;
-        private readonly ILogger _logger;
         private readonly VersionedLog<ulong> _removals = new();
         private readonly Dictionary<Reader, ReaderRows> _readers = new();
 
@@ -16,14 +15,13 @@ namespace Artmann.Net.Replication
         private readonly ArrayBufferWriter<byte> _row = new();
         private readonly List<ulong> _ids = new();
         private readonly List<ulong> _removed = new();
-        private readonly List<DueRow> _due = new();
+        private readonly List<(ulong id, ulong since)> _due = new();
 
         public TableSection(ITable table, int rowsPerUpdate, ILogger logger)
-            : base(table.Name)
+            : base(table.Name, logger)
         {
             _table = table;
             _rowsPerUpdate = rowsPerUpdate;
-            _logger = logger;
         }
 
         public int RemovalCount => _removals.Count;
@@ -135,14 +133,13 @@ namespace Artmann.Net.Replication
             _table.Changed(since, upTo, _ids);
             foreach (var id in _ids)
             {
-                var row = new DueRow { id = id, since = since };
                 if (_rowsPerUpdate == 0)
                 {
-                    _due.Add(row);
+                    _due.Add((id, since));
                 }
                 else if (rows.waitingIds.Add(id))
                 {
-                    rows.waiting.Enqueue(row);
+                    rows.waiting.Enqueue((id, since));
                 }
             }
 
@@ -165,7 +162,7 @@ namespace Artmann.Net.Replication
             var previous = 0UL;
             for (var i = 0; i < _due.Count; i++)
             {
-                var id = _due[i].id;
+                var (id, since) = _due[i];
                 if (i > 0 && id == _due[i - 1].id)
                 {
                     continue;
@@ -173,7 +170,7 @@ namespace Artmann.Net.Replication
 
                 _row.ResetWrittenCount();
                 var whole = !rows.known.Contains(id);
-                if (!_table.Write(id, _due[i].since, ref whole, _row))
+                if (!_table.Write(id, since, ref whole, _row))
                 {
                     continue;
                 }
@@ -262,26 +259,14 @@ namespace Artmann.Net.Replication
             }
         }
 
-        private bool Fail(string message)
-        {
-            _logger?.Log(LogLevel.Error, message);
-            return false;
-        }
-
         private class ReaderRows
         {
             // Sent rows, and those of its snapshot. A row not in here is written whole.
             public readonly HashSet<ulong> known = new();
 
             // Rows over the limit, first come first served. The ids merge edits to the same row.
-            public readonly Queue<DueRow> waiting = new();
+            public readonly Queue<(ulong id, ulong since)> waiting = new();
             public readonly HashSet<ulong> waitingIds = new();
-        }
-
-        private struct DueRow
-        {
-            public ulong id;
-            public ulong since;
         }
     }
 }

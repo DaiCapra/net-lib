@@ -13,7 +13,6 @@ namespace Artmann.Net.Server
         public const int FramesPerSecond = 30;
 
         private readonly IServerGame _game;
-        private readonly MainThread _mainThread;
         private readonly ServerClock _clock;
         private readonly ILogger _logger;
 
@@ -23,15 +22,18 @@ namespace Artmann.Net.Server
         public ServerLoop(IServerGame game, MainThread mainThread, ServerClock clock, ILogger logger)
         {
             _game = game;
-            _mainThread = mainThread;
+            MainThread = mainThread;
             _clock = clock;
             _logger = logger;
         }
 
-        public MainThread MainThread => _mainThread;
+        public MainThread MainThread { get; }
 
         // After a crash: whether the world made it into the crash slot.
         public bool IsCrashSaved { get; private set; }
+
+        // Stop was asked for: the world is saved next, so nothing more should change it.
+        public bool IsStopping => _isStopping;
 
         public void Stop()
         {
@@ -66,7 +68,7 @@ namespace Artmann.Net.Server
         public void Frame()
         {
             _clock.NextFrame();
-            _mainThread.Pump();
+            MainThread.Pump();
             _game.Frame(_clock.UnscaledDeltaTime);
         }
 

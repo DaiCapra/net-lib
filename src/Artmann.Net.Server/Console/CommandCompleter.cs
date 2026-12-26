@@ -77,21 +77,13 @@ namespace Artmann.Net.Server
                 partial = line;
                 _candidates.Add(HelpCommand);
                 _candidates.Add(ClearCommand);
-                foreach (var command in _commands.all)
-                {
-                    _candidates.Add(command.name);
-                }
+                _candidates.AddRange(_commands.all.Select(command => command.name));
             }
             else
             {
+                // The rest of the line is the one argument: a player's name can hold spaces.
                 partial = line.Substring(space + 1);
                 AddArguments(_commands.Find(line.Substring(0, space)));
-            }
-
-            // One argument only: past it there is nothing to complete.
-            if (partial.IndexOf(' ') >= 0)
-            {
-                return line;
             }
 
             foreach (var candidate in _candidates)

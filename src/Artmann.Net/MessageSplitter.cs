@@ -1,5 +1,3 @@
-using System;
-
 namespace Artmann.Net
 {
     public enum SplitResult
@@ -17,7 +15,7 @@ namespace Artmann.Net
     // For a link with a message size limit (Steam: 512 KB). Writes a message as frames under
     // the limit and puts them back together on the other end. Frames arrive in order, since
     // the link is reliable and ordered. The receiving side's message limit depends on who
-    // sends (NetProtocol.MaxClientMessageBytes or MaxHostMessageBytes), so there's no default.
+    // sends (NetLimits.maxClientMessageBytes or maxHostMessageBytes), so there's no default.
     //
     // Frame: kind 0 is a whole message, the rest is the message. Kind 1 is one part: index
     // and count as two bytes each, then that part's bytes.
@@ -33,7 +31,6 @@ namespace Artmann.Net
         // A bigger assembly buffer (a world download) is let go once its message is out.
         private const int KeptAssemblyBytes = 1024 * 1024;
 
-        private readonly int _limit;
         private readonly int _maxMessageBytes;
         private byte[] _assembly = Array.Empty<byte>();
         private int _count;
@@ -47,21 +44,21 @@ namespace Artmann.Net
                 throw new ArgumentOutOfRangeException(nameof(limit));
             }
 
-            _limit = limit;
+            Limit = limit;
             _maxMessageBytes = maxMessageBytes;
         }
 
         // The longest frame; WriteFrame needs a buffer this long.
-        public int Limit => _limit;
+        public int Limit { get; }
 
         public int FrameCount(int messageLength)
         {
-            if (messageLength + WholeHeader <= _limit)
+            if (messageLength + WholeHeader <= Limit)
             {
                 return 1;
             }
 
-            var partBytes = _limit - PartHeader;
+            var partBytes = Limit - PartHeader;
             var count = (messageLength + partBytes - 1) / partBytes;
             if (count > ushort.MaxValue)
             {
@@ -83,7 +80,7 @@ namespace Artmann.Net
                 return message.Length + WholeHeader;
             }
 
-            var partBytes = _limit - PartHeader;
+            var partBytes = Limit - PartHeader;
             var offset = index * partBytes;
             var length = Math.Min(partBytes, message.Length - offset);
             frame[0] = PartKind;

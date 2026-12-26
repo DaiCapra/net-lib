@@ -8,7 +8,7 @@ namespace Artmann.Net
     // keyed by the stretched password. A recorded answer is useless on another link.
     public class PasswordProof
     {
-        public const int RandomBytes = 16;
+        private const int RandomBytes = 16;
 
         // Slows guessing a password from a recorded handshake.
         private const int KeyIterations = 100000;
@@ -16,19 +16,13 @@ namespace Artmann.Net
 
         public byte[] NewRandom()
         {
-            var bytes = new byte[RandomBytes];
-            using var random = RandomNumberGenerator.Create();
-            random.GetBytes(bytes);
-            return bytes;
+            return RandomNumberGenerator.GetBytes(RandomBytes);
         }
 
         // A key the server hands a promoted admin; as strong as a stretched password's.
         public byte[] NewAdminKey()
         {
-            var bytes = new byte[KeyBytes];
-            using var random = RandomNumberGenerator.Create();
-            random.GetBytes(bytes);
-            return bytes;
+            return RandomNumberGenerator.GetBytes(KeyBytes);
         }
 
         public byte[] KeyOf(string password, byte[] salt)
@@ -46,25 +40,13 @@ namespace Artmann.Net
 
         public byte[] ProofOf(byte[] key, byte[] nonce)
         {
-            using var hmac = new HMACSHA256(key);
-            return hmac.ComputeHash(nonce);
+            return HMACSHA256.HashData(key, nonce);
         }
 
         // Same time whatever differs, so the reply time tells a guesser nothing.
         public bool Matches(byte[] proof, byte[] expected)
         {
-            if (proof == null || expected == null || proof.Length != expected.Length)
-            {
-                return false;
-            }
-
-            var difference = 0;
-            for (var i = 0; i < proof.Length; i++)
-            {
-                difference |= proof[i] ^ expected[i];
-            }
-
-            return difference == 0;
+            return proof != null && expected != null && CryptographicOperations.FixedTimeEquals(proof, expected);
         }
     }
 }

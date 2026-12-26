@@ -34,6 +34,20 @@ namespace Artmann.Net.Server.Tests
         }
 
         [Test]
+        public void Names_With_Spaces_Complete()
+        {
+            server.Listen();
+            var completer = Completer();
+            Join("Jo Smith");
+            Join("Jo Smythe");
+
+            Assert.That(completer.Complete("kick jo smi").line, Is.EqualTo("kick Jo Smith"));
+            Assert.That(completer.Complete("kick Jo S").options, Is.EqualTo(new[] { "Jo Smith", "Jo Smythe" }));
+            Assert.That(completer.Hint("promote Jo "), Is.EqualTo("Smith"));
+            Assert.That(completer.Complete("kick Jo Smith now").line, Is.EqualTo("kick Jo Smith now"), "nothing starts with that");
+        }
+
+        [Test]
         public void Choices_Complete()
         {
             Assert.That(Completer().Complete("mode d").line, Is.EqualTo("mode Down"));

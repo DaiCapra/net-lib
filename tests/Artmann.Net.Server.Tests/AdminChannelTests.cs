@@ -102,6 +102,44 @@ namespace Artmann.Net.Server.Tests
             Assert.That(send.Result.answer.message, Is.EqualTo("Saved."));
         }
 
+        [Test]
+        public void Thrown_Command_Is_Refused_And_The_Server_Runs_On()
+        {
+            game.onExecute = () => throw new InvalidOperationException("boom");
+            AdminResult mode = null;
+            AdminResult status = null;
+            Task cli = null;
+            game.onFrame = () => cli ??= Task.Run(() =>
+            {
+                AdminClient.Send(Id, folder, new AdminRequest { command = "mode", argument = "Up" }, out mode);
+                AdminClient.Send(Id, folder, new AdminRequest { command = "status" }, out status);
+                server.Stop();
+            });
+
+            Assert.That(server.Run(), Is.True, "the server crashed");
+
+            Assert.That(cli.Wait(10000), Is.True);
+            Assert.That(mode.ok, Is.False);
+            Assert.That(mode.message, Is.EqualTo("'mode' failed: boom"));
+            Assert.That(status.ok, Is.True);
+            Assert.That(logger.lines.Where(line => line.StartsWith("Error")).ToList(), Has.Count.EqualTo(1).And.Some.Contains("boom"));
+        }
+
+        [Test]
+        public void Command_That_Throws_At_Its_End_Is_Refused_At_Once()
+        {
+            server.Channel.Open(Id, folder);
+            var send = Send(new AdminRequest { command = "save" });
+            Frames(() => game.log.Contains("save"));
+
+            game.write.SetException(new IOException("disk full"));
+            Frames(() => send.IsCompleted);
+
+            Assert.That(send.Result.exitCode, Is.EqualTo(AdminClient.Refused));
+            Assert.That(send.Result.answer.message, Is.EqualTo("'save' failed: disk full"));
+            Assert.That(logger.lines.Where(line => line.StartsWith("Error")).ToList(), Has.Count.EqualTo(1).And.Some.Contains("disk full"));
+        }
+
         // A request still waiting for a frame when the server goes down gets its answer at
         // once, instead of the CLI waiting out its timeout on a main thread nobody pumps.
         [Test]
@@ -117,6 +155,84 @@ namespace Artmann.Net.Server.Tests
             Assert.That(send.Wait(5000), Is.True, "the CLI was left waiting");
             Assert.That(send.Result.exitCode, Is.EqualTo(AdminClient.Refused));
             Assert.That(send.Result.answer.message, Does.Contain("stopped before it could answer"));
+        }
+
+        // Its end may need a frame that never comes.
+        [Test]
+        public void Command_Still_Going_When_The_Server_Stops_Is_Answered_At_Once()
+        {
+            Task<(int exitCode, AdminResult answer)> save = null;
+            game.onFrame = () =>
+            {
+                save ??= Send(new AdminRequest { command = "save" });
+                if (game.log.Contains("save"))
+                {
+                    server.Stop();
+                }
+            };
+
+            Assert.That(server.Run(), Is.True);
+
+            Assert.That(save.Wait(5000), Is.True, "the CLI was left waiting");
+            Assert.That(save.Result.exitCode, Is.EqualTo(AdminClient.Refused));
+            Assert.That(save.Result.answer.message, Is.EqualTo("The server stopped before the command finished."));
+        }
+
+        // The stop waits for the write, so the save did end: its answer is on the main thread's queue, and no
+        // frame comes to run it.
+        [Test]
+        public void Save_That_Ended_While_The_Server_Stopped_Keeps_Its_Answer()
+        {
+            Task<(int exitCode, AdminResult answer)> save = null;
+            game.onFrame = () =>
+            {
+                save ??= Send(new AdminRequest { command = "save" });
+                if (game.log.Contains("save"))
+                {
+                    server.Stop();
+                }
+            };
+
+            // The write ends on a thread of its own, as a real one does.
+            game.onSave = () => Task.Run(() => game.write.SetResult(true)).Wait();
+
+            Assert.That(server.Run(), Is.True);
+
+            Assert.That(save.Wait(5000), Is.True, "the CLI was left waiting");
+            Assert.That(save.Result.answer.message, Is.EqualTo("Saved."));
+        }
+
+        // The world is saved by then: a command would change nothing that is kept.
+        [Test]
+        public void Command_Sent_While_The_Server_Stops_Is_Refused()
+        {
+            Task<(int exitCode, AdminResult answer)> mode = null;
+            game.onFrame = () => server.Stop();
+            game.onSave = () =>
+            {
+                mode = Send(new AdminRequest { command = "mode", argument = "Down" });
+                Thread.Sleep(300);
+            };
+
+            Assert.That(server.Run(), Is.True);
+
+            Assert.That(mode.Wait(5000), Is.True, "the CLI was left waiting");
+            Assert.That(mode.Result.exitCode, Is.EqualTo(AdminClient.Refused));
+            Assert.That(game.log, Has.None.EqualTo("mode Down"));
+        }
+
+        [Test]
+        public void Command_That_Ended_Before_The_Server_Stops_Keeps_Its_Answer()
+        {
+            server.Channel.Open(Id, folder);
+            var send = Send(new AdminRequest { command = "save" });
+            Frames(() => game.log.Contains("save"));
+
+            game.write.SetResult(true);
+            server.Channel.Close(AdminResult.Done("Stopped."));
+
+            Assert.That(send.Wait(5000), Is.True, "the CLI was left waiting");
+            Assert.That(send.Result.answer.message, Is.EqualTo("Saved."));
         }
 
         private Task<(int exitCode, AdminResult answer)> Send(AdminRequest request)

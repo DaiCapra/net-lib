@@ -1,5 +1,3 @@
-using System;
-using System.Collections.Generic;
 using System.Diagnostics;
 
 namespace Artmann.Net
@@ -58,16 +56,21 @@ namespace Artmann.Net
         private readonly NetLimits _limits;
         private readonly PartAssembly _joinParts;
         private readonly PasswordProof _passwordProof = new();
-        private float _elapsed;
-        private float _lastSnapshotProgressAt;
+        private float _sinceSnapshotProgress;
         private float _sinceHostFrame;
+
+        // The game can leave, or connect again, from inside anything the session calls: whoever called compares
+        // this, and leaves the rest of its work when the link is another.
         private ITransport _link;
 
         // Waiting for the host's challenge.
         private HelloMessage _hello;
         private string _password;
+
+        // The admin login waiting for a challenge: one of the two, or neither.
         private string _adminPassword;
         private byte[] _adminLoginKey;
+        private bool _isAdminChallengeAsked;
         private AdminLogin _sentLogin;
 
         // logger: null logs nothing. limits: null keeps the defaults.
@@ -135,7 +138,7 @@ namespace Artmann.Net
         {
             Disconnect();
             _link = link;
-            _lastSnapshotProgressAt = _elapsed;
+            _sinceSnapshotProgress = 0f;
             State = NetClientState.Connecting;
             Refusal = NetRefusal.None;
             HostVersion = null;
@@ -147,12 +150,10 @@ namespace Artmann.Net
 
         public void Disconnect()
         {
-            if (_link == null)
+            if (_link != null)
             {
-                return;
+                End(NetClientState.Idle);
             }
-
-            End(NetClientState.Idle);
         }
 
         public void Update(float deltaSeconds)
@@ -162,24 +163,10 @@ namespace Artmann.Net
                 return;
             }
 
-            _elapsed += deltaSeconds;
-
-            // Ready: the rest is held until the world is loaded, but still read, so a lost host shows.
-            while (_link != null && _link.TryReceive(out var frame))
-            {
-                HeardFromHost();
-                NoteUpdate(frame);
-                if (State == NetClientState.Ready)
-                {
-                    _held.Add(frame);
-                }
-                else
-                {
-                    Handle(frame);
-                }
-            }
-
-            if (_link == null)
+            var link = _link;
+            _sinceSnapshotProgress += deltaSeconds;
+            ReadFrames();
+            if (_link != link)
             {
                 return;
             }
@@ -188,6 +175,10 @@ namespace Artmann.Net
             {
                 // After reading: a client hitch with frames already waiting is not a silent host.
                 WatchForSilence(deltaSeconds);
+                if (_link != link)
+                {
+                    return;
+                }
             }
 
             if (!_link.IsConnected)
@@ -205,13 +196,20 @@ namespace Artmann.Net
                 return false;
             }
 
-            while (_link.TryReceive(out var frame))
+            var link = _link;
+            ReadFrames();
+            if (_link != link)
             {
-                NoteUpdate(frame);
-                _held.Add(frame);
+                return false;
             }
 
-            if (!_link.IsConnected || !TryLoadSnapshot())
+            var isLoaded = link.IsConnected && TryLoadSnapshot();
+            if (_link != link)
+            {
+                return false;
+            }
+
+            if (!isLoaded)
             {
                 End(NetClientState.Disconnected);
                 return false;
@@ -219,7 +217,14 @@ namespace Artmann.Net
 
             _joinParts.Clear();
             State = NetClientState.Joined;
-            HandleHeld();
+
+            // A frame can end the session: that clears _held.
+            for (var i = 0; i < _held.Count; i++)
+            {
+                Handle(_held[i]);
+            }
+
+            _held.Clear();
             return true;
         }
 
@@ -233,7 +238,7 @@ namespace Artmann.Net
             }
 
             _sentAt[request] = Stopwatch.GetTimestamp();
-            _link.Send(_frames.EncodePlain(NetMessageKind.Command, new CommandMessage { request = request, bytes = command }));
+            Send(NetMessageKind.Command, new CommandMessage { request = request, bytes = command });
         }
 
         // The game's own message to the host's game. Only while joined.
@@ -251,7 +256,8 @@ namespace Artmann.Net
             _link?.Flush();
         }
 
-        // The host answers with a challenge; the password itself never goes out.
+        // The host answers with a challenge; the password itself never goes out. A login still waiting for its
+        // challenge is replaced, here and in LoginAdminKey: only the latest is answered.
         public void LoginAdmin(string password)
         {
             if (_link == null)
@@ -260,7 +266,8 @@ namespace Artmann.Net
             }
 
             _adminPassword = password ?? "";
-            _link.Send(_frames.EncodePlain(NetMessageKind.AdminChallengeRequest, 0));
+            _adminLoginKey = null;
+            AskAdminChallenge();
         }
 
         // With the key the server gave when it promoted this player (NetAdminState.key).
@@ -272,26 +279,65 @@ namespace Artmann.Net
             }
 
             _adminLoginKey = key;
-            _link.Send(_frames.EncodePlain(NetMessageKind.AdminChallengeRequest, 0));
+            _adminPassword = null;
+            AskAdminChallenge();
         }
 
         // Argument is null for a command that takes none.
         public void SendAdminCommand(string command, string argument = null)
         {
-            _link?.Send(_frames.EncodePlain(NetMessageKind.AdminCommand, new AdminCommandMessage { command = command, argument = argument }));
+            Send(NetMessageKind.AdminCommand, new AdminCommandMessage { command = command, argument = argument });
         }
 
-        private void NoteUpdate(byte[] frame)
+        // One at a time: the host keeps only the last challenge it sent, so an answer to an earlier one is a wrong
+        // proof. Until it has the hello it reads nothing else, so an earlier login is asked for after it.
+        private void AskAdminChallenge()
         {
-            if (_frames.KindOf(frame) == NetMessageKind.Update)
+            var hasLogin = _adminPassword != null || _adminLoginKey != null;
+            if (hasLogin && _hello == null && !_isAdminChallengeAsked)
             {
-                UpdateReceived?.Invoke(frame.Length - 1);
+                _isAdminChallengeAsked = true;
+                Send(NetMessageKind.AdminChallengeRequest, 0);
+            }
+        }
+
+        private void Send<T>(NetMessageKind kind, T body)
+        {
+            _link?.Send(_frames.EncodePlain(kind, body));
+        }
+
+        // Ready: the rest is held until the world is loaded, but still read, so a lost host shows.
+        private void ReadFrames()
+        {
+            var link = _link;
+            while (_link == link && link.TryReceive(out var frame))
+            {
+                HeardFromHost();
+                if (_link == link && _frames.KindOf(frame) == NetMessageKind.Update)
+                {
+                    UpdateReceived?.Invoke(frame.Length - 1);
+                }
+
+                if (_link != link)
+                {
+                    return;
+                }
+
+                if (State == NetClientState.Ready)
+                {
+                    _held.Add(frame);
+                }
+                else
+                {
+                    Handle(frame);
+                }
             }
         }
 
         // Whatever the host sends, a bad frame ends the session instead of throwing out of Update.
         private void Handle(byte[] frame)
         {
+            var link = _link;
             try
             {
                 HandleFrame(frame);
@@ -299,7 +345,7 @@ namespace Artmann.Net
             catch (Exception e)
             {
                 Log(LogLevel.Error, $"Host sent a frame that could not be handled: {e}");
-                if (_link != null)
+                if (link != null && _link == link)
                 {
                     End(NetClientState.Disconnected);
                 }
@@ -369,37 +415,41 @@ namespace Artmann.Net
             var key = _passwordProof.KeyOf(_password, challenge.salt);
             _hello.proof = _passwordProof.ProofOf(key, challenge.nonce);
             _hello.fingerprint = _game.Fingerprint();
-            _link.Send(_frames.EncodePlain(NetMessageKind.Hello, _hello));
+            Send(NetMessageKind.Hello, _hello);
             _hello = null;
             _password = null;
+            AskAdminChallenge();
         }
 
         private void OnAdminChallenge(ChallengeMessage challenge)
         {
-            if (_adminPassword == null && _adminLoginKey == null)
+            if (!_isAdminChallengeAsked)
             {
                 return;
             }
 
+            _isAdminChallengeAsked = false;
             var key = _adminLoginKey ?? _passwordProof.AdminKeyOf(_adminPassword, challenge.salt);
             _sentLogin = _adminLoginKey != null ? AdminLogin.Key : AdminLogin.Password;
             _adminPassword = null;
             _adminLoginKey = null;
-            _link.Send(_frames.EncodePlain(NetMessageKind.AdminLogin, new AdminLoginMessage { proof = _passwordProof.ProofOf(key, challenge.nonce) }));
+            var proof = _passwordProof.ProofOf(key, challenge.nonce);
+            Send(NetMessageKind.AdminLogin, new AdminLoginMessage { proof = proof, isKey = _sentLogin == AdminLogin.Key });
         }
 
         private void OnAdminState(AdminStateMessage state)
         {
             IsAdmin = state.isAdmin;
-            var isAnswer = state.key == null;
-            var change = new NetAdminState
+            var change = new NetAdminState { isAdmin = IsAdmin, key = state.key };
+
+            // A promotion or demotion can come while a login waits for its answer, and is not that answer.
+            if (state.isLoginAnswer)
             {
-                isAdmin = IsAdmin,
-                key = state.key,
-                isKeyLogin = isAnswer && _sentLogin == AdminLogin.Key,
-                isPasswordLogin = isAnswer && _sentLogin == AdminLogin.Password,
-            };
-            _sentLogin = AdminLogin.None;
+                change.isKeyLogin = _sentLogin == AdminLogin.Key;
+                change.isPasswordLogin = _sentLogin == AdminLogin.Password;
+                _sentLogin = AdminLogin.None;
+            }
+
             AdminChanged?.Invoke(change);
         }
 
@@ -407,7 +457,13 @@ namespace Artmann.Net
         {
             PlayerId = welcome.playerId;
             HostHasAdmin = welcome.hasAdmin;
+            var link = _link;
             SetPlayers(welcome.players);
+            if (_link != link)
+            {
+                return;
+            }
+
             State = welcome.inLobby ? NetClientState.Lobby : NetClientState.Downloading;
         }
 
@@ -428,10 +484,10 @@ namespace Artmann.Net
                 return;
             }
 
-            if (_joinParts.IsComplete || _elapsed - _lastSnapshotProgressAt >= _limits.snapshotProgressSeconds)
+            if (_joinParts.IsComplete || _sinceSnapshotProgress >= _limits.snapshotProgressSeconds)
             {
-                _link.Send(_frames.EncodePlain(NetMessageKind.SnapshotProgress, _joinParts.Received));
-                _lastSnapshotProgressAt = _elapsed;
+                Send(NetMessageKind.SnapshotProgress, _joinParts.Received);
+                _sinceSnapshotProgress = 0f;
             }
 
             if (_joinParts.IsComplete)
@@ -445,6 +501,7 @@ namespace Artmann.Net
         // builds on it: the session ends, and the game joins again for a whole world.
         private void OnUpdate(byte[] update)
         {
+            var link = _link;
             bool applied;
             try
             {
@@ -456,7 +513,7 @@ namespace Artmann.Net
                 applied = false;
             }
 
-            if (!applied)
+            if (!applied && _link == link)
             {
                 End(NetClientState.Disconnected, NetDisconnectReason.OutOfSync);
             }
@@ -475,21 +532,11 @@ namespace Artmann.Net
             }
         }
 
-        private void HandleHeld()
-        {
-            for (var i = 0; i < _held.Count && _link != null; i++)
-            {
-                Handle(_held[i]);
-            }
-
-            _held.Clear();
-        }
-
         private void OnReply(ReplyMessage reply)
         {
             if (_sentAt.Remove(reply.request, out var sentAt))
             {
-                LastRoundTripMs = (Stopwatch.GetTimestamp() - sentAt) * 1000f / Stopwatch.Frequency;
+                LastRoundTripMs = (float)Stopwatch.GetElapsedTime(sentAt).TotalMilliseconds;
             }
 
             _game.OnReply(reply.request, reply.bytes ?? Array.Empty<byte>());
@@ -528,17 +575,19 @@ namespace Artmann.Net
             }
         }
 
-        // why: this end's own reason; without one, a dropped link's is what the host closed it with.
+        // why: this end's own reason, which the host is told too; without one, a dropped link's is what the host
+        // closed it with, and the host is told nothing.
         private void End(NetClientState state, NetDisconnectReason? why = null)
         {
             var lost = State == NetClientState.Joined && state == NetClientState.Disconnected;
             var reason = why ?? (state == NetClientState.Disconnected ? _link.RemoteCloseReason : NetDisconnectReason.Unknown);
-            _link.Close();
+            _link.Close(why ?? NetDisconnectReason.Unknown);
             _link = null;
             _hello = null;
             _password = null;
             _adminPassword = null;
             _adminLoginKey = null;
+            _isAdminChallengeAsked = false;
             _sentLogin = AdminLogin.None;
             HostHasAdmin = false;
             IsAdmin = false;

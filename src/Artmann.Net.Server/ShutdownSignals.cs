@@ -7,16 +7,14 @@ namespace Artmann.Net.Server
     // returns, so the handler waits for the save.
     internal sealed class ShutdownSignals : IDisposable
     {
-        private readonly List<PosixSignalRegistration> _registrations = new();
+        private readonly List<PosixSignalRegistration> _registrations;
         private readonly DedicatedServer _server;
 
         public ShutdownSignals(DedicatedServer server)
         {
             _server = server;
-            _registrations.Add(PosixSignalRegistration.Create(PosixSignal.SIGINT, OnSignal));
-            _registrations.Add(PosixSignalRegistration.Create(PosixSignal.SIGQUIT, OnSignal));
-            _registrations.Add(PosixSignalRegistration.Create(PosixSignal.SIGTERM, OnSignal));
-            _registrations.Add(PosixSignalRegistration.Create(PosixSignal.SIGHUP, OnSignal));
+            PosixSignal[] signals = [PosixSignal.SIGINT, PosixSignal.SIGQUIT, PosixSignal.SIGTERM, PosixSignal.SIGHUP];
+            _registrations = signals.Select(signal => PosixSignalRegistration.Create(signal, OnSignal)).ToList();
         }
 
         public void Dispose()

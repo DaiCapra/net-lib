@@ -1,4 +1,3 @@
-using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 
 namespace Artmann.Net
@@ -6,11 +5,11 @@ namespace Artmann.Net
     // Several listeners as one, so a host can take players over UDP and Steam at once.
     public class CompositeListener : INetListener
     {
-        private readonly List<INetListener> _listeners = new();
+        private readonly INetListener[] _listeners;
 
         public CompositeListener(params INetListener[] listeners)
         {
-            _listeners.AddRange(listeners);
+            _listeners = listeners;
         }
 
         public void Poll()

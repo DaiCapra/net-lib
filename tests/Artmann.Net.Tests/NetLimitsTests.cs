@@ -52,6 +52,18 @@ namespace Artmann.Net.Tests
         }
 
         [Test]
+        public void Refused_Peer_Without_Grace_Is_Closed_At_Once()
+        {
+            Listen(new NetLimits { refusedGraceSeconds = 0f });
+            var link = OpenLink();
+            link.Send(frames.EncodePlain(NetMessageKind.Hello, new HelloMessage()));
+
+            Frame();
+
+            Assert.That(link.IsConnected, Is.False);
+        }
+
+        [Test]
         public void Message_Over_The_Set_Size_Closes_The_Client()
         {
             var client = Join();
@@ -75,13 +87,7 @@ namespace Artmann.Net.Tests
 
             Frame();
 
-            var parts = 0;
-            while (link.TryReceive(out var frame))
-            {
-                parts += frames.KindOf(frame) == NetMessageKind.SnapshotPart ? 1 : 0;
-            }
-
-            Assert.That(parts, Is.EqualTo(4));
+            Assert.That(Received(link, NetMessageKind.SnapshotPart).Count, Is.EqualTo(4));
         }
 
         [Test]

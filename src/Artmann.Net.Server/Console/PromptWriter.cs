@@ -10,7 +10,6 @@ namespace Artmann.Net.Server
         public const string Prompt = "> ";
 
         private readonly TextWriter _out;
-        private readonly object _lock = new();
         private readonly StringBuilder _pending = new();
         private string _text = "";
         private string _hint = "";
@@ -26,11 +25,11 @@ namespace Artmann.Net.Server
         public override Encoding Encoding => _out.Encoding;
 
         // The key reader's lock: drawing and writing never mix.
-        public object Lock => _lock;
+        public object Lock { get; } = new();
 
         public override void Write(char value)
         {
-            lock (_lock)
+            lock (Lock)
             {
                 if (value == '\n')
                 {
@@ -51,7 +50,7 @@ namespace Artmann.Net.Server
                 return;
             }
 
-            lock (_lock)
+            lock (Lock)
             {
                 foreach (var c in value)
                 {
@@ -62,7 +61,7 @@ namespace Artmann.Net.Server
 
         public override void WriteLine(string value)
         {
-            lock (_lock)
+            lock (Lock)
             {
                 Write(value);
                 Write('\n');
@@ -81,7 +80,7 @@ namespace Artmann.Net.Server
         // Empties the window; the prompt starts again at the top.
         public void ClearScreen()
         {
-            lock (_lock)
+            lock (Lock)
             {
                 Console.Clear();
                 _drawn = 0;
@@ -92,7 +91,7 @@ namespace Artmann.Net.Server
         // The server stopped: the prompt goes and isn't drawn again.
         public void ClosePrompt()
         {
-            lock (_lock)
+            lock (Lock)
             {
                 Erase();
                 _isClosed = true;
@@ -102,7 +101,7 @@ namespace Artmann.Net.Server
         // A line above the prompt, then the prompt again.
         public void PrintAbove(string line)
         {
-            lock (_lock)
+            lock (Lock)
             {
                 Erase();
                 _out.WriteLine(line);

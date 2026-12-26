@@ -1,16 +1,11 @@
-using System;
-using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
-using System.Net;
-using System.Threading.Tasks;
 using LiteNetLib;
 
 namespace Artmann.Net.LiteNet
 {
-    // The host's UDP listener. Events arrive only inside Poll, on the caller's thread.
-    public class LiteNetListener : LiteNetEvents, INetListener, INetStats
+    // The host's UDP listener. Links come, fill and close only inside Poll.
+    public class LiteNetListener : LiteNetSocket, INetListener
     {
-        private readonly NetManager _manager;
         private readonly Queue<ITransport> _accepted = new();
         private readonly Dictionary<int, LiteNetPeerTransport> _links = new();
         private readonly string _key;
@@ -19,15 +14,10 @@ namespace Artmann.Net.LiteNet
         // The key is the game's own word: a connector with another one is turned away, as are other programs on the port.
         // limits: null keeps the defaults.
         public LiteNetListener(string key, NetLimits limits = null)
+            : base(limits ??= new NetLimits())
         {
             _key = key;
-            _limits = limits ?? new NetLimits();
-            _manager = new NetManager(this)
-            {
-                EnableStatistics = true,
-                DisconnectTimeout = _limits.disconnectTimeoutMs,
-                ChannelsCount = ChannelStripes.Channels,
-            };
+            _limits = limits;
         }
 
         // Makes every listener local only, whatever Start is asked for. Test runs set it: a test
@@ -35,23 +25,16 @@ namespace Artmann.Net.LiteNet
         public static bool AlwaysLocal;
 
         // The port it listens on; useful when started on port 0 (any free port).
-        public int Port => _manager.LocalPort;
+        public int Port => manager.LocalPort;
 
-        public long BytesSent => _manager.Statistics.BytesSent;
-
-        public long BytesReceived => _manager.Statistics.BytesReceived;
-
-        public int RoundTripMs
+        public override int RoundTripMs
         {
             get
             {
                 var worst = 0;
                 foreach (var link in _links.Values)
                 {
-                    if (link.RoundTripMs > worst)
-                    {
-                        worst = link.RoundTripMs;
-                    }
+                    worst = Math.Max(worst, link.RoundTripMs);
                 }
 
                 return worst;
@@ -62,12 +45,7 @@ namespace Artmann.Net.LiteNet
         // doesn't ask to let it through the firewall.
         public bool Start(int port, bool localOnly = false)
         {
-            if (localOnly || AlwaysLocal)
-            {
-                return _manager.Start(IPAddress.Loopback, IPAddress.IPv6Loopback, port);
-            }
-
-            return _manager.Start(port);
+            return Open(port, localOnly || AlwaysLocal);
         }
 
         // Pays LiteNetLib's first-use costs (JIT, statics, the first socket) on a worker thread, so the first real Start
@@ -97,56 +75,42 @@ namespace Artmann.Net.LiteNet
 
         public void Poll()
         {
-            _manager.PollEvents();
-        }
-
-        // Every peer's queued sends go out now, not at the manager's next update.
-        public void Flush()
-        {
-            _manager.TriggerUpdate();
+            manager.PollEvents();
         }
 
         public bool TryAccept([NotNullWhen(true)] out ITransport? link)
         {
-            if (_accepted.Count == 0)
-            {
-                link = null;
-                return false;
-            }
-
-            link = _accepted.Dequeue();
-            return true;
+            return _accepted.TryDequeue(out link);
         }
 
         public void Stop()
         {
-            _manager.Stop();
+            manager.Stop();
             _accepted.Clear();
             _links.Clear();
         }
 
-        public override void OnConnectionRequest(ConnectionRequest request)
+        protected override void OnConnectionRequest(ConnectionRequest request)
         {
             request.AcceptIfKey(_key);
         }
 
-        public override void OnPeerConnected(NetPeer peer)
+        protected override void OnPeerConnected(NetPeer peer)
         {
             var link = new LiteNetPeerTransport(peer, _limits.maxClientMessageBytes);
             _links[peer.Id] = link;
             _accepted.Enqueue(link);
         }
 
-        public override void OnPeerDisconnected(NetPeer peer, DisconnectInfo info)
+        protected override void OnPeerDisconnected(NetPeer peer, DisconnectInfo info)
         {
-            if (_links.TryGetValue(peer.Id, out var link))
+            if (_links.Remove(peer.Id, out var link))
             {
-                link.MarkDisconnected();
-                _links.Remove(peer.Id);
+                link.MarkDisconnected(ReasonOf(info));
             }
         }
 
-        public override void OnNetworkReceive(NetPeer peer, NetPacketReader reader, byte channel, DeliveryMethod method)
+        protected override void OnNetworkReceive(NetPeer peer, NetPacketReader reader, byte channel, DeliveryMethod method)
         {
             if (_links.TryGetValue(peer.Id, out var link))
             {

@@ -54,6 +54,30 @@ namespace Artmann.Net.Server.Tests
             Assert.That(_lines, Has.Some.Contains("No player 'Jo Smith'"));
         }
 
+        // Two spaces in a row are part of the name too.
+        [TestCase("Jo Smith")]
+        [TestCase("Jo  Smith")]
+        public void Completed_Name_With_Spaces_Is_Kicked(string name)
+        {
+            var completer = new CommandCompleter(server.Admin.Commands, new CompletionLists(game.Session, setup.bans, setup.admins));
+            Join(name);
+
+            server.Console.Execute(completer.Complete("kick jo ").line);
+
+            Assert.That(_lines, Is.EqualTo(new[] { $"> kick {name}", $"Kicked {name}." }));
+        }
+
+        [Test]
+        public void Thrown_Command_Is_Refused_And_Logged()
+        {
+            game.onExecute = () => throw new InvalidOperationException("boom");
+
+            server.Console.Execute("mode Up");
+
+            Assert.That(_lines, Is.EqualTo(new[] { "> mode Up", "'mode' failed: boom" }));
+            Assert.That(logger.lines.Where(line => line.StartsWith("Error")).ToList(), Has.Count.EqualTo(1).And.Some.Contains("boom"));
+        }
+
         [TestCase("status now", "Use: status")]
         [TestCase("kick", "Use: kick <player>")]
         public void Wrong_Number_Of_Words_Is_Refused(string line, string answer)

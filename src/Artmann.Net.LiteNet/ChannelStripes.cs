@@ -1,5 +1,3 @@
-using System;
-using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 
 namespace Artmann.Net.LiteNet
@@ -23,7 +21,7 @@ namespace Artmann.Net.LiteNet
 
         private readonly MessageSplitter _sendSplitter;
         private readonly MessageSplitter _receiveSplitter;
-        private readonly byte[] _frame;
+        private readonly byte[] _frame = new byte[FrameBytes];
         private readonly Queue<byte[]>[] _early = new Queue<byte[]>[Channels];
         private readonly Queue<byte[]> _messages = new();
         private readonly int _maxEarlyBytes;
@@ -36,14 +34,11 @@ namespace Artmann.Net.LiteNet
             _sendSplitter = new MessageSplitter(FrameBytes, int.MaxValue);
             _receiveSplitter = new MessageSplitter(FrameBytes, maxReceiveBytes);
             _maxEarlyBytes = maxReceiveBytes;
-            _frame = new byte[FrameBytes];
             for (var i = 0; i < Channels; i++)
             {
                 _early[i] = new Queue<byte[]>();
             }
         }
-
-        public int Count => _messages.Count;
 
         public void Send(byte[] message, IFrameSender sender)
         {
@@ -73,9 +68,7 @@ namespace Artmann.Net.LiteNet
                     return false;
                 }
 
-                var early = new byte[length];
-                Buffer.BlockCopy(data, offset, early, 0, length);
-                _early[channel].Enqueue(early);
+                _early[channel].Enqueue(data.AsSpan(offset, length).ToArray());
                 return true;
             }
 
@@ -85,9 +78,8 @@ namespace Artmann.Net.LiteNet
             }
 
             // Frames that came ahead of this one.
-            while (_early[_receiveChannel].Count > 0)
+            while (_early[_receiveChannel].TryDequeue(out var frame))
             {
-                var frame = _early[_receiveChannel].Dequeue();
                 _earlyBytes -= frame.Length;
                 if (!Join(frame, 0, frame.Length))
                 {
@@ -100,14 +92,7 @@ namespace Artmann.Net.LiteNet
 
         public bool TryTake([NotNullWhen(true)] out byte[]? message)
         {
-            if (_messages.Count == 0)
-            {
-                message = null;
-                return false;
-            }
-
-            message = _messages.Dequeue();
-            return true;
+            return _messages.TryDequeue(out message);
         }
 
         private bool Join(byte[] frame, int offset, int length)

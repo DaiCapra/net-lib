@@ -10,8 +10,6 @@ namespace Artmann.Net.Server
     // blocks writes) then never holds up the game or a save that logs.
     public class ServerLog : ILogger, IDisposable
     {
-        private const string FileName = "server";
-        private const string Extension = ".log";
         private const int FlushWaitMs = 2000;
         private const long BytesPerMegabyte = 1024 * 1024;
 
@@ -51,9 +49,18 @@ namespace Artmann.Net.Server
                 LogLevel.Warn => (ServerLogLevel.Warning, "WARN "),
                 _ => (ServerLogLevel.Information, "INFO "),
             };
-            if (least >= Level)
+            if (least < Level)
             {
-                Add(name, message);
+                return;
+            }
+
+            try
+            {
+                _lines.Add($"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {name} {message}");
+            }
+            catch (InvalidOperationException)
+            {
+                // A line logged while the log closes is dropped.
             }
         }
 
@@ -64,19 +71,6 @@ namespace Artmann.Net.Server
             _writer.Join(FlushWaitMs);
         }
 
-        // A line logged while the log closes is dropped.
-        private void Add(string level, string message)
-        {
-            try
-            {
-                _lines.Add($"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {level} {message}");
-            }
-            catch (InvalidOperationException)
-            {
-                // Closed.
-            }
-        }
-
         private void WriteLines()
         {
             foreach (var line in _lines.GetConsumingEnumerable())
@@ -85,14 +79,7 @@ namespace Artmann.Net.Server
                 WriteToFile(line);
             }
 
-            try
-            {
-                _file?.Dispose();
-            }
-            catch (Exception)
-            {
-                // Closing a broken file must not end the thread with an error.
-            }
+            CloseFile();
         }
 
         // A closed or broken console stops being written to; the file goes on.
@@ -137,18 +124,24 @@ namespace Artmann.Net.Server
             {
                 // A full disk or a locked folder must not take the server down with it. The
                 // file is dropped, so the next line tries to open it again.
-                try
-                {
-                    _file?.Dispose();
-                }
-                catch (Exception)
-                {
-                    // Already broken.
-                }
-
-                _file = null;
+                CloseFile();
                 WriteToConsole($"Could not write the log file: {e.Message}");
             }
+        }
+
+        // Closing a broken file must not end the thread with an error.
+        private void CloseFile()
+        {
+            try
+            {
+                _file?.Dispose();
+            }
+            catch (Exception)
+            {
+                // Already broken.
+            }
+
+            _file = null;
         }
 
         private StreamWriter Open()
@@ -174,8 +167,7 @@ namespace Artmann.Net.Server
 
         private string PathOf(int index)
         {
-            var name = index == 0 ? FileName + Extension : $"{FileName}.{index}{Extension}";
-            return Path.Combine(_folder, name);
+            return Path.Combine(_folder, index == 0 ? "server.log" : $"server.{index}.log");
         }
     }
 }

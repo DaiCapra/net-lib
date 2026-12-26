@@ -106,11 +106,13 @@ namespace Artmann.Net.Server
         // The reader is at the section's start, and at its end afterwards.
         private static void CheckKeys(ref Utf8JsonReader reader, byte[] bytes, JsonObject known, string section, List<string> defaulted)
         {
+            // Upper and lower case count, unlike in the object's own lookup.
+            var names = known.Select(property => property.Key).ToList();
             var found = new HashSet<string>();
             while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
             {
                 var key = reader.GetString()!;
-                if (!IsKnown(known, key))
+                if (!names.Contains(key))
                 {
                     var line = 1 + bytes.AsSpan(0, (int)reader.TokenStartIndex).Count((byte)'\n');
                     throw new ServerConfigException($"{FileName} has an unknown key '{section}{key}' at line {line}.");
@@ -128,27 +130,7 @@ namespace Artmann.Net.Server
                 }
             }
 
-            foreach (var (key, _) in known)
-            {
-                if (!found.Contains(key))
-                {
-                    defaulted.Add(section + key);
-                }
-            }
-        }
-
-        // Upper and lower case count, unlike in the object's own lookup.
-        private static bool IsKnown(JsonObject known, string key)
-        {
-            foreach (var (name, _) in known)
-            {
-                if (name == key)
-                {
-                    return true;
-                }
-            }
-
-            return false;
+            defaulted.AddRange(names.Where(name => !found.Contains(name)).Select(name => section + name));
         }
 
         private static T Read<T>(string text) where T : ServerConfig

@@ -1,6 +1,3 @@
-using System;
-using System.Collections.Generic;
-
 namespace Artmann.Net
 {
     public class NetHostSettings
@@ -46,22 +43,18 @@ namespace Artmann.Net
         private readonly INetHostGame _game;
         private readonly ILogger _logger;
         private readonly NetFrames _frames = new();
-        private readonly List<Peer> _peers = new();
+        private readonly List<HostPeer> _peers = new();
         private readonly List<NetPlayer> _players = new();
-        private readonly Dictionary<string, float> _passwordCooldowns = new();
-        private readonly List<string> _cooldownAddresses = new();
-        private readonly List<string> _expiredAddresses = new();
-        private readonly PasswordProof _passwordProof = new();
-
-        // This session's salt, and the key made from the password. No key: no password.
-        private byte[] _passwordSalt;
-        private byte[] _passwordKey;
-        private byte[] _adminKey;
+        private PasswordGate _passwords;
         private INetListener _listener;
         private NetHostSettings _settings;
         private NetLimits _limits;
         private NetPlayer _hostPlayer;
         private int _nextPlayerId = 1;
+
+        // Goes up when a session stops. The game can stop it, or start another, from inside anything the session
+        // calls: whoever called compares this, and leaves the rest of its work when the session is another.
+        private int _session;
         private float _sendTimer;
         private bool _received;
         private bool _needsFlush;
@@ -109,14 +102,7 @@ namespace Artmann.Net
 
         // Unlike Players, this reflects disconnects even during PlayerLeft,
         // before the published player list is rebuilt.
-        public int ConnectedPlayerCount
-        {
-            get
-            {
-                var count = _listener != null && _settings.hasHostPlayer ? 1 : 0;
-                return count + ClientCount;
-            }
-        }
+        private int ConnectedPlayerCount => (IsListening && _settings.hasHostPlayer ? 1 : 0) + ClientCount;
 
         // Joined players on a link, so not the host's own.
         public int ClientCount
@@ -126,7 +112,7 @@ namespace Artmann.Net
                 var count = 0;
                 foreach (var peer in _peers)
                 {
-                    if (IsJoined(peer))
+                    if (peer.IsJoined)
                     {
                         count++;
                     }
@@ -145,11 +131,7 @@ namespace Artmann.Net
             _hostPlayer = new NetPlayer { id = 0, name = settings.hostName, color = settings.hostColor, isHost = true };
             _nextPlayerId = 1;
             _sendTimer = 0f;
-            _passwordSalt = _passwordProof.NewRandom();
-            var hasPassword = !string.IsNullOrEmpty(settings.password);
-            _passwordKey = hasPassword ? _passwordProof.KeyOf(settings.password, _passwordSalt) : null;
-            var hasAdmin = settings.admin != null && !string.IsNullOrEmpty(settings.adminPassword);
-            _adminKey = hasAdmin ? _passwordProof.AdminKeyOf(settings.adminPassword, _passwordSalt) : null;
+            _passwords = new PasswordGate(settings);
             RebuildPlayers();
         }
 
@@ -157,20 +139,27 @@ namespace Artmann.Net
         public void Stop(NetDisconnectReason? why = null)
         {
             var reason = why ?? (IsInLobby ? NetDisconnectReason.LobbyClosed : NetDisconnectReason.HostClosed);
-            foreach (var peer in _peers)
+            var session = _session;
+
+            // Each is taken out before the game hears of it, so a stop from inside PlayerLeft goes on with the others.
+            while (_peers.Count > 0)
             {
+                var peer = _peers[0];
+                _peers.RemoveAt(0);
                 peer.link.Close(peer.player != null ? reason : NetDisconnectReason.Unknown);
                 if (peer.player != null)
                 {
                     PlayerLeft?.Invoke(peer.player.id, ConnectedPlayerCount);
+                    if (_session != session)
+                    {
+                        return;
+                    }
                 }
             }
 
-            _peers.Clear();
-            _passwordCooldowns.Clear();
-            _passwordKey = null;
-            _adminKey = null;
-            _passwordSalt = null;
+            _session++;
+            _received = false;
+            _playersChanged = false;
             _listener?.Stop();
             _listener = null;
             _players.Clear();
@@ -180,7 +169,8 @@ namespace Artmann.Net
         }
 
         // The answer to a player's command. It goes out after this frame's update, and makes that
-        // update go to the player now instead of at its interval.
+        // update go to the player now instead of at its interval. Called from inside ReplySent, it waits for the
+        // next frame's update.
         public void Reply(int playerId, uint request, byte[] reply)
         {
             FindPeer(playerId)?.replies.Add(new ReplyMessage { request = request, bytes = reply });
@@ -190,7 +180,7 @@ namespace Artmann.Net
         public void Send(int playerId, byte[] message)
         {
             var peer = FindPeer(playerId);
-            if (peer != null && IsJoined(peer))
+            if (peer != null && peer.IsJoined)
             {
                 Send(peer, _frames.Wrap(NetMessageKind.Message, message));
             }
@@ -214,11 +204,7 @@ namespace Artmann.Net
 
         public void Kick(int playerId)
         {
-            var peer = FindPeer(playerId);
-            if (peer != null)
-            {
-                peer.link.Close(NetDisconnectReason.Kicked);
-            }
+            FindPeer(playerId)?.link.Close(NetDisconnectReason.Kicked);
         }
 
         // The game replaced its world (it loaded another): the players who have the old one are sent away
@@ -237,15 +223,7 @@ namespace Artmann.Net
         // A joined player, or null.
         public NetPlayer FindPlayer(int playerId)
         {
-            foreach (var player in _players)
-            {
-                if (player.id == playerId)
-                {
-                    return player;
-                }
-            }
-
-            return null;
+            return _players.Find(player => player.id == playerId);
         }
 
         // The joined player's network address, or null.
@@ -283,10 +261,15 @@ namespace Artmann.Net
                 AddPeer(link);
             }
 
+            var session = _session;
             foreach (var peer in _peers)
             {
                 peer.budget.Refill(deltaSeconds);
                 ReceiveFrom(peer);
+                if (_session != session)
+                {
+                    return;
+                }
             }
         }
 
@@ -297,20 +280,38 @@ namespace Artmann.Net
                 return;
             }
 
+            var session = _session;
             if (!_received)
             {
                 Receive(deltaSeconds);
+                if (_session != session)
+                {
+                    return;
+                }
             }
 
             _received = false;
             _roundSent = false;
 
-            CountDownPasswordCooldowns(deltaSeconds);
-            CloseRefused(deltaSeconds);
-            CloseOverdueHellos(deltaSeconds);
+            _passwords.Update(deltaSeconds);
+            CloseOverdue(deltaSeconds);
             UpdateSnapshotUploads(deltaSeconds);
+            if (_session != session)
+            {
+                return;
+            }
+
             RemoveDropped();
+            if (_session != session)
+            {
+                return;
+            }
+
             SendUpdatesWhenDue(deltaSeconds);
+            if (_session != session)
+            {
+                return;
+            }
 
             if (_playersChanged)
             {
@@ -358,144 +359,135 @@ namespace Artmann.Net
 
         private void AddPeer(ITransport link)
         {
-            var hasRoom = CountPending(null) < _limits.maxPendingPeers && CountPending(link.Address) < _limits.maxPendingPerAddress;
-            if (!hasRoom)
+            var pending = _peers.Count(peer => peer.player == null);
+            var pendingHere = _peers.Count(peer => peer.player == null && peer.link.Address == link.Address);
+            if (pending >= _limits.maxPendingPeers || pendingHere >= _limits.maxPendingPerAddress)
             {
                 link.Close();
                 return;
             }
 
-            var peer = new Peer { link = link, nonce = _passwordProof.NewRandom(), budget = new PeerBudget(_limits) };
-            _peers.Add(peer);
-            Send(peer, _frames.Encode(NetMessageKind.Challenge, new ChallengeMessage { nonce = peer.nonce, salt = _passwordSalt }));
+            var added = new HostPeer(link, _limits);
+            _peers.Add(added);
+            SendChallenge(added, NetMessageKind.Challenge);
         }
 
-        // Peers that have not joined yet. address null counts them all.
-        private int CountPending(string address)
-        {
-            var count = 0;
-            foreach (var peer in _peers)
-            {
-                var isCounted = address == null || peer.link.Address == address;
-                if (peer.player == null && isCounted)
-                {
-                    count++;
-                }
-            }
-
-            return count;
-        }
-
-        private void ReceiveFrom(Peer peer)
+        private void ReceiveFrom(HostPeer peer)
         {
             while (peer.link.IsConnected && peer.link.TryReceive(out var frame))
             {
-                if (!TryHandle(peer, frame))
-                {
-                    return;
-                }
+                Handle(peer, frame);
             }
         }
 
-        // False when the peer was closed and must not be read again.
-        private bool TryHandle(Peer peer, byte[] frame)
+        // Whatever a client sends, a bad frame closes its link instead of throwing out of Receive.
+        private void Handle(HostPeer peer, byte[] frame)
         {
             if (frame.Length > _limits.maxClientMessageBytes)
             {
                 CloseBadPeer(peer, $"a frame of {frame.Length} bytes is over the limit");
-                return false;
+                return;
             }
 
             if (!peer.budget.TrySpend(frame.Length))
             {
                 CloseBadPeer(peer, "it sent more than a client may");
-                return false;
+                return;
             }
 
             // A refused peer's frames are drained, so it can't keep guessing on one link.
-            if (peer.refusedFor > 0f)
+            if (peer.isRefused)
             {
-                return true;
+                return;
             }
 
             try
             {
-                Handle(peer, frame);
-                return true;
+                HandleFrame(peer, frame);
             }
             catch (Exception e)
             {
                 CloseBadPeer(peer, e.Message);
-                return false;
             }
         }
 
-        private void Handle(Peer peer, byte[] frame)
+        private void HandleFrame(HostPeer peer, byte[] frame)
         {
             var kind = _frames.KindOf(frame);
             if (peer.player == null)
             {
-                HandleHello(peer, kind, frame);
+                if (kind == NetMessageKind.Hello && _frames.DecodePlain<HelloMessage>(frame) is { } hello)
+                {
+                    Greet(peer, hello);
+                }
+
+                return;
             }
-            else if (kind == NetMessageKind.SnapshotProgress)
+
+            switch (kind)
             {
-                ReadSnapshotProgress(peer, frame);
-            }
-            else if (kind == NetMessageKind.Command)
-            {
-                HandleCommand(peer, frame);
-            }
-            else if (kind == NetMessageKind.Message)
-            {
-                _game.OnMessage(peer.player.id, _frames.BodyOf(frame));
-            }
-            else if (kind == NetMessageKind.AdminChallengeRequest)
-            {
-                SendAdminChallenge(peer);
-            }
-            else if (kind == NetMessageKind.AdminLogin)
-            {
-                HandleAdminLogin(peer, frame);
-            }
-            else if (kind == NetMessageKind.AdminCommand)
-            {
-                HandleAdminCommand(peer, frame);
+                case NetMessageKind.SnapshotProgress:
+                    ReadSnapshotProgress(peer, frame);
+                    break;
+                case NetMessageKind.Command:
+                    HandleCommand(peer, frame);
+                    break;
+                case NetMessageKind.Message:
+                    _game.OnMessage(peer.player.id, _frames.BodyOf(frame));
+                    break;
+                case NetMessageKind.AdminChallengeRequest:
+                    SendChallenge(peer, NetMessageKind.AdminChallenge);
+                    break;
+                case NetMessageKind.AdminLogin:
+                    HandleAdminLogin(peer, frame);
+                    break;
+                case NetMessageKind.AdminCommand:
+                    HandleAdminCommand(peer, frame);
+                    break;
             }
         }
 
-        private void SetAdmin(Peer peer, bool isAdmin, byte[] key)
+        private void SetAdmin(HostPeer peer, bool isAdmin, byte[] key, bool isLoginAnswer = false)
         {
             if (peer?.player == null)
             {
                 return;
             }
 
-            peer.isAdmin = isAdmin;
             peer.player.isAdmin = isAdmin;
             _playersChanged = true;
-            Send(peer, _frames.Encode(NetMessageKind.AdminState, new AdminStateMessage { isAdmin = isAdmin, key = key }));
+            Send(peer, _frames.Encode(NetMessageKind.AdminState, new AdminStateMessage { isAdmin = isAdmin, key = key, isLoginAnswer = isLoginAnswer }));
         }
 
-        private void SendAdminChallenge(Peer peer)
+        private void SendChallenge(HostPeer peer, NetMessageKind kind)
         {
-            peer.adminNonce = _passwordProof.NewRandom();
-            Send(peer, _frames.Encode(NetMessageKind.AdminChallenge, new ChallengeMessage { nonce = peer.adminNonce, salt = _passwordSalt }));
+            peer.nonce = _passwords.NewNonce();
+            Send(peer, _frames.Encode(kind, new ChallengeMessage { nonce = peer.nonce, salt = _passwords.Salt }));
         }
 
-        // The same cooldown as a wrong join password, so guessing is just as slow.
-        private void HandleAdminLogin(Peer peer, byte[] frame)
+        // A wrong password starts the same cooldown as a wrong join password, so guessing is just as slow.
+        private void HandleAdminLogin(HostPeer peer, byte[] frame)
         {
             var login = _frames.DecodePlain<AdminLoginMessage>(frame);
-            var nonce = peer.adminNonce;
-            peer.adminNonce = null;
+            var nonce = peer.nonce;
+            peer.nonce = null;
 
-            var isCoolingDown = _passwordCooldowns.ContainsKey(peer.link.Address);
-            var canCheck = _settings.admin != null && nonce != null && login?.proof != null && !isCoolingDown;
-            var isRight = canCheck && IsAdminProof(login.proof, nonce);
-            if (canCheck && !isRight)
+            var address = peer.link.Address;
+            var canCheck = _settings.admin != null && nonce != null && login?.proof != null;
+            var isRight = false;
+            if (canCheck && login.isKey)
             {
-                StartPasswordCooldown(peer.link.Address);
-                Log(LogLevel.Warn, $"Wrong admin password or key from {peer.link.Address}");
+                // A key can't be guessed, so a wrong one (the server no longer takes it) costs nothing.
+                isRight = _passwords.IsAdminKey(login.proof, nonce);
+            }
+            else if (canCheck && !_passwords.IsCoolingDown(address))
+            {
+                isRight = _passwords.IsAdminPassword(login.proof, nonce);
+                if (!isRight)
+                {
+                    _passwords.StartCooldown(address);
+                    Log(LogLevel.Warn, $"Wrong admin password from {address}");
+                }
             }
 
             if (isRight)
@@ -504,33 +496,14 @@ namespace Artmann.Net
             }
 
             // A login that failed or couldn't be checked never demotes: the player keeps what they had.
-            SetAdmin(peer, isRight || peer.isAdmin, null);
+            SetAdmin(peer, isRight || peer.player.isAdmin, null, isLoginAnswer: true);
         }
 
-        // The admin password's key, or a key a promoted player kept.
-        private bool IsAdminProof(byte[] proof, byte[] nonce)
-        {
-            if (_adminKey != null && _passwordProof.Matches(proof, _passwordProof.ProofOf(_adminKey, nonce)))
-            {
-                return true;
-            }
-
-            foreach (var key in _settings.admin.Keys)
-            {
-                if (_passwordProof.Matches(proof, _passwordProof.ProofOf(key, nonce)))
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
-        private void HandleAdminCommand(Peer peer, byte[] frame)
+        private void HandleAdminCommand(HostPeer peer, byte[] frame)
         {
             var message = _frames.DecodePlain<AdminCommandMessage>(frame);
             NetAdminReply reply;
-            if (!peer.isAdmin || _settings.admin == null)
+            if (!peer.player.isAdmin || _settings.admin == null)
             {
                 reply = new NetAdminReply { ok = false, message = "Only an admin can do that." };
             }
@@ -547,29 +520,15 @@ namespace Artmann.Net
             Send(peer, _frames.Encode(NetMessageKind.AdminReply, new AdminReplyMessage { ok = reply.ok, message = reply.message }));
         }
 
-        private void HandleHello(Peer peer, NetMessageKind kind, byte[] frame)
-        {
-            if (kind != NetMessageKind.Hello)
-            {
-                return;
-            }
-
-            var hello = _frames.DecodePlain<HelloMessage>(frame);
-            if (hello != null)
-            {
-                Greet(peer, hello);
-            }
-        }
-
         // Everything sent goes through here, so the end of the frame puts it on the wire.
-        private void Send(Peer peer, byte[] frame)
+        private void Send(HostPeer peer, byte[] frame)
         {
             peer.link.Send(frame);
             _needsFlush = true;
         }
 
         // A command without bytes still reaches the game, so the player gets an answer.
-        private void HandleCommand(Peer peer, byte[] frame)
+        private void HandleCommand(HostPeer peer, byte[] frame)
         {
             var message = _frames.DecodePlain<CommandMessage>(frame);
             if (message != null)
@@ -578,24 +537,31 @@ namespace Artmann.Net
             }
         }
 
-        private void CloseBadPeer(Peer peer, string reason)
+        private void CloseBadPeer(HostPeer peer, string reason)
         {
             Log(LogLevel.Warn, $"Closed a peer at {peer.link.Address}: {reason}");
             peer.link.Close();
         }
 
-        private void Greet(Peer peer, HelloMessage hello)
+        private void Greet(HostPeer peer, HelloMessage hello)
         {
+            var session = _session;
             var refusal = Check(peer, hello);
+            if (_session != session)
+            {
+                return;
+            }
+
             if (refusal != NetRefusal.None)
             {
                 if (refusal == NetRefusal.WrongPassword)
                 {
-                    StartPasswordCooldown(peer.link.Address);
+                    _passwords.StartCooldown(peer.link.Address);
                 }
 
                 Send(peer, _frames.Encode(NetMessageKind.Refused, new RefusedMessage { reason = (int)refusal, version = _game.Version }));
-                peer.refusedFor = _limits.refusedGraceSeconds;
+                peer.isRefused = true;
+                peer.closeIn = _limits.refusedGraceSeconds;
                 return;
             }
 
@@ -605,6 +571,7 @@ namespace Artmann.Net
                 name = SanitiseName(hello.name),
                 color = SanitiseColor(hello.color),
             };
+            peer.nonce = null;
             _playersChanged = true;
             RebuildPlayers();
 
@@ -613,12 +580,16 @@ namespace Artmann.Net
                 playerId = peer.player.id,
                 players = _players,
                 inLobby = IsInLobby,
-                hasAdmin = _adminKey != null,
+                hasAdmin = _passwords.HasAdminPassword,
             }));
 
             if (IsInLobby)
             {
                 Send(peer, EncodeLobby());
+                if (_session != session)
+                {
+                    return;
+                }
             }
 
             PlayerJoined?.Invoke(peer.player);
@@ -631,10 +602,53 @@ namespace Artmann.Net
                 return;
             }
 
+            var session = _session;
+            var active = CountUploads(deltaSeconds);
+            var slots = Math.Max(1, _settings.maxWorldUploads);
+            foreach (var peer in _peers)
+            {
+                if (!peer.IsJoined || peer.hasWorld)
+                {
+                    continue;
+                }
+
+                if (active >= slots)
+                {
+                    TellQueued(peer, deltaSeconds);
+                    continue;
+                }
+
+                // The others get their updates first, so the world this player gets is where their
+                // stream stands: a game that sends every player the same updates needs that.
+                if (!_roundSent)
+                {
+                    SendUpdates(true);
+                    if (_session != session)
+                    {
+                        return;
+                    }
+                }
+
+                var isSent = TrySendWorld(peer);
+                if (_session != session)
+                {
+                    return;
+                }
+
+                if (isSent)
+                {
+                    active++;
+                }
+            }
+        }
+
+        // The uploads still going on. One that stopped moving is closed.
+        private int CountUploads(float deltaSeconds)
+        {
             var active = 0;
             foreach (var peer in _peers)
             {
-                if (!peer.link.IsConnected || peer.snapshotBytes == 0)
+                if (!peer.link.IsConnected || !peer.IsUploading)
                 {
                     continue;
                 }
@@ -649,69 +663,53 @@ namespace Artmann.Net
                 active++;
             }
 
-            var slots = Math.Max(1, _settings.maxWorldUploads);
-            foreach (var peer in _peers)
+            return active;
+        }
+
+        private void TellQueued(HostPeer peer, float deltaSeconds)
+        {
+            peer.snapshotNoticeIn -= deltaSeconds;
+            if (peer.snapshotNoticeIn <= 0f)
             {
-                if (!IsJoined(peer) || peer.hasWorld)
-                {
-                    continue;
-                }
-
-                if (active >= slots)
-                {
-                    peer.snapshotNoticeIn -= deltaSeconds;
-                    if (peer.snapshotNoticeIn <= 0f)
-                    {
-                        Send(peer, SnapshotQueuedFrame);
-                        peer.snapshotNoticeIn = _limits.snapshotQueueNoticeSeconds;
-                    }
-                    continue;
-                }
-
-                // The others get their updates first, so the world this player gets is where their
-                // stream stands: a game that sends every player the same updates needs that.
-                if (!_roundSent)
-                {
-                    SendUpdates(true);
-                }
-
-                if (TrySendWorld(peer))
-                {
-                    active++;
-                }
+                Send(peer, SnapshotQueuedFrame);
+                peer.snapshotNoticeIn = _limits.snapshotQueueNoticeSeconds;
             }
         }
 
-        private void ReadSnapshotProgress(Peer peer, byte[] frame)
+        private void ReadSnapshotProgress(HostPeer peer, byte[] frame)
         {
-            if (peer.snapshotBytes == 0)
+            if (!peer.IsUploading)
             {
                 return;
             }
 
             var received = _frames.DecodePlain<int>(frame);
-            if (received <= peer.snapshotReceived || received > peer.snapshotBytes)
+            if (received > peer.snapshotReceived && received <= peer.snapshotBytes)
             {
-                return;
-            }
-
-            peer.snapshotReceived = received;
-            peer.snapshotIdleSeconds = 0f;
-            if (received == peer.snapshotBytes)
-            {
-                peer.snapshotBytes = 0;
+                peer.snapshotReceived = received;
+                peer.snapshotIdleSeconds = 0f;
             }
         }
 
-        private bool TrySendWorld(Peer peer)
+        private bool TrySendWorld(HostPeer peer)
         {
             try
             {
                 // Set first: a world that could not be written is not tried again.
                 peer.hasWorld = true;
+                var session = _session;
                 var snapshot = _game.WriteSnapshot(peer.player.id);
+                if (_session != session)
+                {
+                    return false;
+                }
+
                 peer.snapshotBytes = snapshot.Length;
-                SendSnapshot(peer, snapshot);
+                foreach (var part in PartAssembly.Split(snapshot, _limits.snapshotPartBytes))
+                {
+                    Send(peer, _frames.Encode(NetMessageKind.SnapshotPart, part));
+                }
+
                 WorldSent?.Invoke(peer.player.id);
                 return peer.link.IsConnected;
             }
@@ -723,25 +721,16 @@ namespace Artmann.Net
             }
         }
 
-        // Not restarted by a refusal during the cooldown, so retrying can't lock an honest player out.
-        private void StartPasswordCooldown(string address)
+        private NetRefusal Check(HostPeer peer, HelloMessage hello)
         {
-            if (!_passwordCooldowns.ContainsKey(address))
-            {
-                _passwordCooldowns[address] = _limits.wrongPasswordCooldownSeconds;
-            }
-        }
-
-        private NetRefusal Check(Peer peer, HelloMessage hello)
-        {
-            var link = peer.link;
-            if (_settings.bans != null && _settings.bans.IsBanned(link.Address))
+            var address = peer.link.Address;
+            if (_settings.bans != null && _settings.bans.IsBanned(address))
             {
                 return NetRefusal.Banned;
             }
 
             // Cooling down: refused without reading the password.
-            if (_passwordCooldowns.ContainsKey(link.Address))
+            if (_passwords.IsCoolingDown(address))
             {
                 return NetRefusal.WrongPassword;
             }
@@ -752,7 +741,8 @@ namespace Artmann.Net
                 return NetRefusal.VersionMismatch;
             }
 
-            if (!HasPassword(peer, hello))
+            // The proof answers this peer's own nonce, so one recorded on another link fails.
+            if (!_passwords.CanJoin(hello.proof, peer.nonce))
             {
                 return NetRefusal.WrongPassword;
             }
@@ -770,17 +760,6 @@ namespace Artmann.Net
             return theirs != null && theirs.AsSpan().SequenceEqual(ours);
         }
 
-        // The proof answers this peer's own nonce, so one recorded on another link fails.
-        private bool HasPassword(Peer peer, HelloMessage hello)
-        {
-            if (_passwordKey == null)
-            {
-                return true;
-            }
-
-            return _passwordProof.Matches(hello.proof, _passwordProof.ProofOf(_passwordKey, peer.nonce));
-        }
-
         private string SanitiseName(string name)
         {
             if (name == null)
@@ -789,58 +768,16 @@ namespace Artmann.Net
             }
 
             var cleaned = name.Replace("<", "").Replace(">", "").Trim();
-            return cleaned.Length > _limits.maxNameLength ? cleaned.Substring(0, _limits.maxNameLength) : cleaned;
+
+            // Trimmed again: the cut can fall right after a space.
+            return cleaned.Length > _limits.maxNameLength ? cleaned.Substring(0, _limits.maxNameLength).TrimEnd() : cleaned;
         }
 
+        // '#' then 6 or 8 hex digits, or none.
         private static string SanitiseColor(string color)
         {
-            var isHex = IsHexColor(color);
+            var isHex = color?.Length is 7 or 9 && color[0] == '#' && color.Skip(1).All(Uri.IsHexDigit);
             return isHex ? color : "";
-        }
-
-        // '#' then 6 or 8 hex digits.
-        private static bool IsHexColor(string color)
-        {
-            if (string.IsNullOrEmpty(color) || color[0] != '#')
-            {
-                return false;
-            }
-
-            var digits = color.Length - 1;
-            if (digits != 6 && digits != 8)
-            {
-                return false;
-            }
-
-            for (var i = 1; i < color.Length; i++)
-            {
-                if (!Uri.IsHexDigit(color[i]))
-                {
-                    return false;
-                }
-            }
-
-            return true;
-        }
-
-        private void SendSnapshot(Peer peer, byte[] snapshot)
-        {
-            var partBytes = _limits.snapshotPartBytes;
-            var count = Math.Max(1, (int)(((long)snapshot.Length + partBytes - 1) / partBytes));
-            for (var index = 0; index < count; index++)
-            {
-                var offset = index * partBytes;
-                var length = Math.Min(partBytes, snapshot.Length - offset);
-                var part = new byte[length];
-                Buffer.BlockCopy(snapshot, offset, part, 0, length);
-                Send(peer, _frames.Encode(NetMessageKind.SnapshotPart, new SnapshotPartMessage
-                {
-                    index = index,
-                    count = count,
-                    totalBytes = snapshot.Length,
-                    bytes = part,
-                }));
-            }
         }
 
         // Every send interval, and right away to a peer with replies waiting, so a
@@ -863,89 +800,62 @@ namespace Artmann.Net
         private void SendUpdates(bool round)
         {
             _roundSent |= round;
+            var session = _session;
             foreach (var peer in _peers)
             {
                 var ready = peer.hasWorld && peer.link.IsConnected;
                 if (ready && (round || peer.replies.Count > 0))
                 {
                     SendUpdate(peer);
+                    if (_session != session)
+                    {
+                        return;
+                    }
                 }
             }
         }
 
         // Something goes out even when nothing changed, so the client can tell a quiet host from a lost one.
-        private void SendUpdate(Peer peer)
+        private void SendUpdate(HostPeer peer)
         {
+            var session = _session;
             var update = _game.WriteUpdate(peer.player.id);
-            Send(peer, update != null ? _frames.Wrap(NetMessageKind.Update, update) : IdleFrame);
-
-            foreach (var reply in peer.replies)
-            {
-                Send(peer, _frames.Encode(NetMessageKind.Reply, reply));
-                ReplySent?.Invoke(peer.player.id, reply.request);
-            }
-
-            peer.replies.Clear();
-            UpdatesSent++;
-        }
-
-        private void CountDownPasswordCooldowns(float deltaSeconds)
-        {
-            if (_passwordCooldowns.Count == 0)
+            if (_session != session)
             {
                 return;
             }
 
-            _cooldownAddresses.Clear();
-            _cooldownAddresses.AddRange(_passwordCooldowns.Keys);
-            _expiredAddresses.Clear();
-            foreach (var address in _cooldownAddresses)
+            Send(peer, update != null ? _frames.Wrap(NetMessageKind.Update, update) : IdleFrame);
+
+            // Each is taken out before the game hears of it. One added from inside ReplySent stays for the next
+            // update: this one was written before it.
+            for (var left = peer.replies.Count; left > 0; left--)
             {
-                var secondsLeft = _passwordCooldowns[address] - deltaSeconds;
-                if (secondsLeft > 0f)
+                var reply = peer.replies[0];
+                peer.replies.RemoveAt(0);
+                Send(peer, _frames.Encode(NetMessageKind.Reply, reply));
+                ReplySent?.Invoke(peer.player.id, reply.request);
+                if (_session != session)
                 {
-                    _passwordCooldowns[address] = secondsLeft;
-                }
-                else
-                {
-                    _expiredAddresses.Add(address);
+                    return;
                 }
             }
 
-            foreach (var address in _expiredAddresses)
-            {
-                _passwordCooldowns.Remove(address);
-            }
+            UpdatesSent++;
         }
 
-        private void CloseRefused(float deltaSeconds)
+        // Peers that said no hello in time, and refused ones that had time to read why.
+        private void CloseOverdue(float deltaSeconds)
         {
             foreach (var peer in _peers)
             {
-                if (peer.refusedFor <= 0f)
+                if (peer.player != null)
                 {
                     continue;
                 }
 
-                peer.refusedFor -= deltaSeconds;
-                if (peer.refusedFor <= 0f)
-                {
-                    peer.link.Close();
-                }
-            }
-        }
-
-        private void CloseOverdueHellos(float deltaSeconds)
-        {
-            foreach (var peer in _peers)
-            {
-                if (peer.player != null || peer.refusedFor > 0f)
-                {
-                    continue;
-                }
-
-                peer.pendingFor += deltaSeconds;
-                if (peer.pendingFor >= _limits.helloDeadlineSeconds)
+                peer.closeIn -= deltaSeconds;
+                if (peer.closeIn <= 0f)
                 {
                     peer.link.Close();
                 }
@@ -954,6 +864,7 @@ namespace Artmann.Net
 
         private void RemoveDropped()
         {
+            var session = _session;
             var joinedPeerLeft = false;
             for (var i = _peers.Count - 1; i >= 0; i--)
             {
@@ -968,7 +879,19 @@ namespace Artmann.Net
                 if (peer.player != null)
                 {
                     joinedPeerLeft = true;
+
+                    // Only a reason the player gave: none comes with an ordinary leave, or when the host closed the link.
+                    var reason = peer.link.RemoteCloseReason;
+                    if (reason != NetDisconnectReason.Unknown)
+                    {
+                        Log(LogLevel.Info, $"{peer.player.name} left: {reason}");
+                    }
+
                     PlayerLeft?.Invoke(peer.player.id, ConnectedPlayerCount);
+                    if (_session != session)
+                    {
+                        return;
+                    }
                 }
             }
 
@@ -991,14 +914,19 @@ namespace Artmann.Net
         }
 
         // Encodes only when someone has joined: a host alone sends nothing, and the first encode of a kind is slow.
+        // Before the loop: writing the lobby calls the game.
         private void SendToJoined(Func<byte[]> encode)
         {
-            byte[] message = null;
+            if (ClientCount == 0)
+            {
+                return;
+            }
+
+            var message = encode();
             foreach (var peer in _peers)
             {
-                if (IsJoined(peer))
+                if (peer.IsJoined)
                 {
-                    message ??= encode();
                     Send(peer, message);
                 }
             }
@@ -1013,54 +941,21 @@ namespace Artmann.Net
             }
             foreach (var peer in _peers)
             {
-                if (IsJoined(peer))
+                if (peer.IsJoined)
                 {
                     _players.Add(peer.player);
                 }
             }
         }
 
-        private static bool IsJoined(Peer peer)
+        private HostPeer FindPeer(int playerId)
         {
-            return peer.player != null && peer.link.IsConnected;
-        }
-
-        private Peer FindPeer(int playerId)
-        {
-            foreach (var peer in _peers)
-            {
-                if (peer.player != null && peer.player.id == playerId)
-                {
-                    return peer;
-                }
-            }
-
-            return null;
+            return _peers.Find(peer => peer.player?.id == playerId);
         }
 
         private void Log(LogLevel level, string message)
         {
             _logger?.Log(level, message);
-        }
-
-        private class Peer
-        {
-            public ITransport link;
-            public byte[] nonce;
-            public NetPlayer player;
-
-            // The world went to this player, or was tried: updates follow.
-            public bool hasWorld;
-            public float refusedFor;
-            public float pendingFor;
-            public int snapshotBytes;
-            public int snapshotReceived;
-            public float snapshotIdleSeconds;
-            public float snapshotNoticeIn;
-            public readonly List<ReplyMessage> replies = new();
-            public PeerBudget budget;
-            public byte[] adminNonce;
-            public bool isAdmin;
         }
     }
 }

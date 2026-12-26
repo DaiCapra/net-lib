@@ -1,4 +1,3 @@
-using System.Collections.Generic;
 using MessagePack;
 
 namespace Artmann.Net
@@ -7,7 +6,7 @@ namespace Artmann.Net
     // client must match. What the game sends inside them is the game's to version, in its fingerprint.
     public static class NetProtocol
     {
-        public const int Version = 16;
+        public const int Version = 17;
 
         // The rest are the defaults of NetLimits.
 
@@ -184,6 +183,10 @@ namespace Artmann.Net
     public class AdminLoginMessage
     {
         [Key(0)] public byte[] proof;
+
+        // The proof is of a key the server gave (HostSession.GrantAdmin), not of the typed password. The host
+        // checks it against the keys only.
+        [Key(1)] public bool isKey;
     }
 
     [MessagePackObject]
@@ -193,6 +196,9 @@ namespace Artmann.Net
 
         // Set when the server promoted this player: the key to log in with next time.
         [Key(1)] public byte[] key;
+
+        // The answer to the player's AdminLogin. Not set when the host promoted or demoted by itself.
+        [Key(2)] public bool isLoginAnswer;
     }
 
     [MessagePackObject]

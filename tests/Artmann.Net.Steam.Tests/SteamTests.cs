@@ -30,6 +30,34 @@ namespace Artmann.Net.Steam.Tests
             Assert.That(steamId, Is.EqualTo(0UL));
         }
 
+        // 1000 is the first of Steam's end reasons that are an app's own; 5003 is Steam's, for a remote timeout.
+        [TestCase(1006, NetDisconnectReason.OutOfSync)]
+        [TestCase(1000, NetDisconnectReason.Unknown)]
+        [TestCase(1200, NetDisconnectReason.Unknown)]
+        [TestCase(5003, NetDisconnectReason.Unknown)]
+        [TestCase(0, NetDisconnectReason.Unknown)]
+        public void Link_Closed_By_The_Far_End_Has_Its_Reason(int endReason, NetDisconnectReason expected)
+        {
+            var link = new SteamLink(default, 76561198000000101, 1024);
+
+            link.MarkDisconnected(endReason);
+
+            Assert.That(link.IsConnected, Is.False);
+            Assert.That(link.RemoteCloseReason, Is.EqualTo(expected));
+        }
+
+        // What Steam says of a link that is already closed is not why it closed.
+        [Test]
+        public void Link_Already_Closed_Keeps_Its_Reason()
+        {
+            var link = new SteamLink(default, 76561198000000101, 1024);
+            link.MarkDisconnected(0);
+
+            link.MarkDisconnected(1006);
+
+            Assert.That(link.RemoteCloseReason, Is.EqualTo(NetDisconnectReason.Unknown));
+        }
+
         [Test]
         public void Join_Request_Gives_The_Hosts_Steam_Id()
         {

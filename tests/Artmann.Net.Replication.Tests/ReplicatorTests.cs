@@ -477,9 +477,38 @@ namespace Artmann.Net.Replication.Tests
             Assert.That(host.ChecksOf("text"), Is.EqualTo(checks + 1));
         }
 
-        // Another world: neither a signal nor the hash tells of what differs in it.
         [Test]
-        public void Scan_Of_All_Looks_At_Every_Value()
+        public void Value_Signaled_While_It_Is_Written_Is_Looked_At_Again()
+        {
+            var text = "a";
+            var host = new Replicator();
+            ReplicatedValue value = null;
+            value = host.AddValue("text", into =>
+            {
+                Codec.Write(text, into);
+                if (text == "b")
+                {
+                    text = "c";
+                    value.Signal();
+                }
+            }, null, onSignal: true);
+            host.Join(0);
+            text = "b";
+            value.Signal();
+            host.Scan();
+            host.Write(0);
+            var checks = host.ChecksOf("text");
+
+            host.Scan();
+
+            Assert.That(host.Write(0), Is.Not.Null);
+            host.Scan();
+            Assert.That(host.ChecksOf("text"), Is.EqualTo(checks + 1));
+        }
+
+        // The snapshot has the change, though neither a signal nor the hash told of it.
+        [Test]
+        public void Join_Looks_At_Every_Value()
         {
             var text = "a";
             var host = new Replicator();
@@ -488,7 +517,7 @@ namespace Artmann.Net.Replication.Tests
             host.Join(0);
             text = "b";
 
-            host.Scan(all: true);
+            host.Join(1);
 
             Assert.That(Replicator.PartsOf(host.Write(0)).Select(part => part.Name), Is.EqualTo(new[] { "hashed", "signaled" }));
         }

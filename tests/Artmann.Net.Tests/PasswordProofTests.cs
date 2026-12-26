@@ -25,7 +25,7 @@ namespace Artmann.Net.Tests
             Assert.That(_sentByClients, Is.Not.Empty);
             foreach (var frame in _sentByClients)
             {
-                Assert.That(Contains(frame, password), Is.False);
+                Assert.That(frame.AsSpan().IndexOf(password), Is.EqualTo(-1));
             }
         }
 
@@ -72,44 +72,11 @@ namespace Artmann.Net.Tests
             Assert.That(host.Players.Count, Is.EqualTo(2));
         }
 
-        // The refusal the host sent on this link, or None.
+        // The refusal the host sent on this link.
         private NetRefusal RefusalOn(ITransport link)
         {
-            while (link.TryReceive(out var frame))
-            {
-                if (frames.KindOf(frame) == NetMessageKind.Refused)
-                {
-                    return (NetRefusal)frames.Decode<RefusedMessage>(frame).reason;
-                }
-            }
-
-            return NetRefusal.None;
-        }
-
-        private static bool Contains(byte[] frame, byte[] part)
-        {
-            for (var start = 0; start + part.Length <= frame.Length; start++)
-            {
-                if (MatchesAt(frame, part, start))
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
-        private static bool MatchesAt(byte[] frame, byte[] part, int start)
-        {
-            for (var i = 0; i < part.Length; i++)
-            {
-                if (frame[start + i] != part[i])
-                {
-                    return false;
-                }
-            }
-
-            return true;
+            var refused = Received(link, NetMessageKind.Refused).Single();
+            return (NetRefusal)frames.Decode<RefusedMessage>(refused).reason;
         }
 
         // Keeps a copy of everything sent through it.

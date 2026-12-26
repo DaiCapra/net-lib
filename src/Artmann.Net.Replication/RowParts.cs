@@ -4,9 +4,9 @@ namespace Artmann.Net.Replication
     public readonly ref struct RowParts
     {
         private readonly ReadOnlySpan<byte> _row;
-        private readonly List<Part> _parts;
+        private readonly List<(string name, Range range)> _parts;
 
-        internal RowParts(ReadOnlySpan<byte> row, List<Part> parts, List<string> gone, bool isWhole)
+        internal RowParts(ReadOnlySpan<byte> row, List<(string name, Range range)> parts, List<string> gone, bool isWhole)
         {
             _row = row;
             _parts = parts;
@@ -23,13 +23,6 @@ namespace Artmann.Net.Replication
 
         public string Name(int index) => _parts[index].name;
 
-        public ReadOnlySpan<byte> Bytes(int index) => _row.Slice(_parts[index].start, _parts[index].length);
-
-        internal struct Part
-        {
-            public string name;
-            public int start;
-            public int length;
-        }
+        public ReadOnlySpan<byte> Bytes(int index) => _row[_parts[index].range];
     }
 }

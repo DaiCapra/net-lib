@@ -10,9 +10,9 @@ namespace Artmann.Net.Steam
         // Reads a player's Steam ID. False for anything else, an IP address included.
         public static bool TryParse(string text, out ulong steamId)
         {
-            var isNumber = ulong.TryParse(text?.Trim(), out steamId);
-            var isPlayer = (steamId & ~AccountMask) == PlayerBase && (steamId & AccountMask) != 0;
-            if (isNumber && isPlayer)
+            if (ulong.TryParse(text?.Trim(), out steamId)
+                && (steamId & ~AccountMask) == PlayerBase
+                && (steamId & AccountMask) != 0)
             {
                 return true;
             }

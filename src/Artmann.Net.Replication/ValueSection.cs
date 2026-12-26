@@ -11,32 +11,29 @@ namespace Artmann.Net.Replication
         private readonly Func<ulong> _hash;
         private readonly bool _always;
         private readonly bool _onSignal;
-        private readonly ReplicatedValue _value;
-        private readonly ILogger _logger;
 
         private ArrayBufferWriter<byte> _bytes = new();
         private ArrayBufferWriter<byte> _next = new();
         private ulong _lastHash;
 
-        // 0: not scanned yet.
         private ulong _version;
 
         public ValueSection(string name, Action<IBufferWriter<byte>> write, Action<ReadOnlySpan<byte>> read, bool always, Func<ulong> hash,
-            bool onSignal, ReplicatedValue value, ILogger logger)
-            : base(name)
+            bool onSignal, ILogger logger)
+            : base(name, logger)
         {
             _write = write;
             _read = read;
             _always = always;
             _hash = hash;
             _onSignal = onSignal;
-            _value = value;
-            _logger = logger;
         }
+
+        public ReplicatedValue Value { get; } = new();
 
         public override void Scan(ulong version, bool all)
         {
-            var isForced = _value.TakeSignal() || all;
+            var isForced = Value.TakeSignal() || all;
             if (_onSignal && !isForced)
             {
                 return;
@@ -52,7 +49,7 @@ namespace Artmann.Net.Replication
             _lastHash = hash;
             _next.ResetWrittenCount();
             _write(_next);
-            if (_version == 0 || !_next.WrittenSpan.SequenceEqual(_bytes.WrittenSpan))
+            if (!_next.WrittenSpan.SequenceEqual(_bytes.WrittenSpan))
             {
                 (_bytes, _next) = (_next, _bytes);
                 _version = version;
@@ -84,8 +81,7 @@ namespace Artmann.Net.Replication
             }
             catch (Exception e)
             {
-                _logger?.Log(LogLevel.Error, $"Value '{Name}' could not be applied: {e}");
-                return false;
+                return Fail($"Value '{Name}' could not be applied: {e}");
             }
         }
     }

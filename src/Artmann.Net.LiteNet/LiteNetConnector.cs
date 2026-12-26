@@ -1,4 +1,3 @@
-using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Net;
 using LiteNetLib;
@@ -8,68 +7,52 @@ namespace Artmann.Net.LiteNet
     // A client's UDP link to the host. Owns its NetManager and polls it whenever the inbox
     // runs dry, so ClientSession.Update drives it. Messages sent before the connection is up
     // wait and go out once it is.
-    public class LiteNetConnector : LiteNetEvents, ITransport, INetStats, IFrameSender
+    public class LiteNetConnector : LiteNetSocket, ITransport, IFrameSender
     {
-        private readonly NetManager _manager;
+        private readonly string _key;
         private readonly ChannelStripes _stripes;
         private readonly List<byte[]> _waiting = new();
         private NetPeer _peer;
         private bool _connected;
         private bool _closed;
-        private readonly string _key;
 
         // The key must be the listener's. limits: null keeps the defaults.
         public LiteNetConnector(string key, NetLimits limits = null)
+            : base(limits ??= new NetLimits())
         {
-            limits ??= new NetLimits();
             _key = key;
             _stripes = new ChannelStripes(limits.maxHostMessageBytes);
-            _manager = new NetManager(this)
-            {
-                EnableStatistics = true,
-                DisconnectTimeout = limits.disconnectTimeoutMs,
-                ChannelsCount = ChannelStripes.Channels,
-            };
         }
 
         public bool IsConnected => !_closed;
         public NetDisconnectReason RemoteCloseReason { get; private set; }
 
         // The socket threads run until Close.
-        public bool IsRunning => _manager.IsRunning;
+        public bool IsRunning => manager.IsRunning;
 
         public string Address { get; private set; } = "";
 
-        public long BytesSent => _manager.Statistics.BytesSent;
+        public override int RoundTripMs => _peer?.RoundTripTime ?? 0;
 
-        public long BytesReceived => _manager.Statistics.BytesReceived;
-
-        public int RoundTripMs => _peer?.RoundTripTime ?? 0;
-
-        public void Connect(string host, int port)
+        // False when no socket could be opened; the link is closed then.
+        public bool Connect(string host, int port)
         {
             Address = host;
             // A link to this machine stays on loopback, so the firewall isn't asked about it.
-            if (IsLocal(host))
+            if (!Open(0, localOnly: IsLocal(host)))
             {
-                _manager.Start(IPAddress.Loopback, IPAddress.IPv6Loopback, 0);
-            }
-            else
-            {
-                _manager.Start();
+                Close();
+                return false;
             }
 
-            _peer = _manager.Connect(host, port, _key);
+            _peer = manager.Connect(host, port, _key);
+            return true;
         }
 
         private static bool IsLocal(string host)
         {
-            if (string.Equals(host, "localhost", System.StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-
-            return IPAddress.TryParse(host, out var address) && IPAddress.IsLoopback(address);
+            return string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase)
+                || (IPAddress.TryParse(host, out var address) && IPAddress.IsLoopback(address));
         }
 
         public void Send(byte[] message)
@@ -89,19 +72,16 @@ namespace Artmann.Net.LiteNet
             }
         }
 
-        public void Flush()
-        {
-            if (!_closed && _manager.IsRunning)
-            {
-                _manager.TriggerUpdate();
-            }
-        }
-
         public bool TryReceive([NotNullWhen(true)] out byte[]? message)
         {
-            if (_stripes.Count == 0 && !_closed)
+            if (_stripes.TryTake(out message))
             {
-                _manager.PollEvents();
+                return true;
+            }
+
+            if (!_closed)
+            {
+                manager.PollEvents();
             }
 
             return _stripes.TryTake(out message);
@@ -111,13 +91,17 @@ namespace Artmann.Net.LiteNet
         public void Close(NetDisconnectReason reason = NetDisconnectReason.Unknown)
         {
             _closed = true;
-            if (_manager.IsRunning)
+
+            // Stop tells the host too, but can't carry a reason.
+            if (reason != NetDisconnectReason.Unknown)
             {
-                _manager.Stop();
+                _peer?.Disconnect(new[] { (byte)reason });
             }
+
+            manager.Stop();
         }
 
-        public override void OnPeerConnected(NetPeer peer)
+        protected override void OnPeerConnected(NetPeer peer)
         {
             _connected = true;
             foreach (var message in _waiting)
@@ -128,18 +112,13 @@ namespace Artmann.Net.LiteNet
             _waiting.Clear();
         }
 
-        public override void OnPeerDisconnected(NetPeer peer, DisconnectInfo info)
+        protected override void OnPeerDisconnected(NetPeer peer, DisconnectInfo info)
         {
-            if (info.Reason == DisconnectReason.RemoteConnectionClose
-                && info.AdditionalData?.AvailableBytes == 1
-                && info.AdditionalData.TryGetByte(out var reason))
-            {
-                RemoteCloseReason = (NetDisconnectReason)reason;
-            }
+            RemoteCloseReason = ReasonOf(info);
             _closed = true;
         }
 
-        public override void OnNetworkReceive(NetPeer peer, NetPacketReader reader, byte channel, DeliveryMethod method)
+        protected override void OnNetworkReceive(NetPeer peer, NetPacketReader reader, byte channel, DeliveryMethod method)
         {
             var ok = _stripes.Receive(channel, reader.RawData, reader.Position, reader.AvailableBytes);
             reader.Recycle();
@@ -154,7 +133,7 @@ namespace Artmann.Net.LiteNet
             _peer.Send(frame, 0, length, channel, DeliveryMethod.ReliableOrdered);
         }
 
-        public override void OnConnectionRequest(ConnectionRequest request)
+        protected override void OnConnectionRequest(ConnectionRequest request)
         {
             request.Reject();
         }

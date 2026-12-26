@@ -23,4 +23,11 @@
     <ProjectReference Include="..\..\src\Artmann.Net.Steam\Artmann.Net.Steam.csproj" />
   </ItemGroup>
 
+  <!-- SteamLink's constructor takes a Steam type. -->
+  <ItemGroup>
+    <Reference Include="Steamworks.NET">
+      <HintPath>..\..\lib\Steamworks.NET\Steamworks.NET.dll</HintPath>
+    </Reference>
+  </ItemGroup>
+
 </Project>

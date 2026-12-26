@@ -108,7 +108,6 @@ namespace Artmann.Net.Steam
             }
         }
 
-        // A friend accepted an invite, or picked Join Game, while this game runs.
         private void OnJoinRequested(GameRichPresenceJoinRequested_t request)
         {
             if (SteamIds.TryParse(request.m_rgchConnect, out var hostSteamId))

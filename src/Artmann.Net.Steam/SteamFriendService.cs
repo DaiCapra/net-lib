@@ -4,8 +4,6 @@ namespace Artmann.Net.Steam
     // telling Steam this player is hosting.
     public class SteamFriendService
     {
-        private readonly FriendOrder _order = new();
-
         public SteamFriendService(IFriendSource source)
         {
             Source = source;
@@ -20,7 +18,7 @@ namespace Artmann.Net.Steam
         public void FillOnline(List<SteamFriend> into)
         {
             Source.Fill(into);
-            into.Sort(_order);
+            into.Sort(Compare);
         }
 
         public bool Invite(ulong friendId, string connect)
@@ -41,20 +39,28 @@ namespace Artmann.Net.Steam
         // Changes when who is listed, or what they show, changes: lists rebuild only then.
         public static int SignatureOf(List<SteamFriend> friends)
         {
-            unchecked
+            var signature = new HashCode();
+            foreach (var friend in friends)
             {
-                var signature = friends.Count;
-                foreach (var friend in friends)
-                {
-                    signature = signature * 31 + friend.id.GetHashCode();
-                    signature = signature * 31 + (friend.name?.GetHashCode() ?? 0);
-                    signature = signature * 31 + (friend.isInGame ? 1 : 0);
-                    signature = signature * 31 + friend.hostSteamId.GetHashCode();
-                    signature = signature * 31 + (friend.hasPassword ? 1 : 0);
-                }
-
-                return signature;
+                signature.Add(friend);
             }
+
+            return signature.ToHashCode();
+        }
+
+        private static int Compare(SteamFriend a, SteamFriend b)
+        {
+            if (a.IsHosting != b.IsHosting)
+            {
+                return a.IsHosting ? -1 : 1;
+            }
+
+            if (a.isInGame != b.isInGame)
+            {
+                return a.isInGame ? -1 : 1;
+            }
+
+            return string.Compare(a.name, b.name, StringComparison.OrdinalIgnoreCase);
         }
     }
 }
