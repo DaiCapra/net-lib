@@ -9,6 +9,10 @@ namespace Artmann.Net.Tests
         public HostSession host;
         public readonly List<string> log = new();
 
+        // Client: what OnUpdate does with the next updates.
+        public bool failsUpdates;
+        public bool throwsOnUpdates;
+
         // Host: what the players' stream last carried, and this frame's update once it is written.
         private int _sent;
         private byte[] _update;
@@ -61,10 +65,21 @@ namespace Artmann.Net.Tests
             return true;
         }
 
-        public void OnUpdate(byte[] update)
+        public bool OnUpdate(byte[] update)
         {
+            if (throwsOnUpdates)
+            {
+                throw new InvalidOperationException("No such row.");
+            }
+
+            if (failsUpdates)
+            {
+                return false;
+            }
+
             value = BitConverter.ToInt32(update);
             log.Add($"update {value}");
+            return true;
         }
 
         public void OnReply(uint request, byte[] reply)

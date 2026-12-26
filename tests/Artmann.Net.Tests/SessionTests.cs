@@ -125,6 +125,80 @@ namespace Artmann.Net.Tests
             Assert.That(host.Players.Count, Is.EqualTo(2));
         }
 
+        [Test]
+        public void Update_The_Game_Cannot_Apply_Ends_The_Session_Out_Of_Sync()
+        {
+            var bad = Join();
+            var good = Join();
+            var ends = Ends(bad);
+            bad.game.failsUpdates = true;
+
+            game.value = 5;
+            FramesUntil(() => bad.session.State == NetClientState.Disconnected, 10);
+
+            Assert.That(ends, Is.EqualTo(new[] { "OutOfSync lost" }));
+            Assert.That(good.game.value, Is.EqualTo(5));
+            Assert.That(good.session.State, Is.EqualTo(NetClientState.Joined));
+        }
+
+        [Test]
+        public void Update_The_Game_Throws_On_Ends_The_Session_Out_Of_Sync()
+        {
+            var client = Join();
+            var ends = Ends(client);
+            client.game.throwsOnUpdates = true;
+
+            game.value = 5;
+            FramesUntil(() => client.session.State == NetClientState.Disconnected, 10);
+
+            Assert.That(ends, Is.EqualTo(new[] { "OutOfSync lost" }));
+        }
+
+        // The host's game loaded another world: nobody can be brought there by updates.
+        [Test]
+        public void Resync_Sends_The_Players_With_The_World_To_Join_Again()
+        {
+            var first = Join();
+            var second = Join();
+            var firstEnds = Ends(first);
+            var secondEnds = Ends(second);
+
+            game.value = 70;
+            host.Resync();
+            FramesUntil(() => host.Players.Count == 1, 10);
+
+            Assert.That(firstEnds, Is.EqualTo(new[] { "OutOfSync lost" }));
+            Assert.That(secondEnds, Is.EqualTo(new[] { "OutOfSync lost" }));
+            Assert.That(first.game.value, Is.EqualTo(0), "no update on the way out");
+
+            var again = Join();
+            Assert.That(again.game.value, Is.EqualTo(70));
+        }
+
+        // The world it gets when its turn comes is the new one.
+        [Test]
+        public void Resync_Leaves_A_Player_Still_Waiting_For_The_World()
+        {
+            host.OpenLobby();
+            var waiting = Connect();
+            FramesUntil(() => waiting.session.State == NetClientState.Lobby);
+
+            game.value = 70;
+            host.Resync();
+            host.StartGame();
+            FramesUntil(() => waiting.session.State == NetClientState.Ready);
+
+            Assert.That(waiting.session.LoadWorld(), Is.True);
+            Assert.That(waiting.game.value, Is.EqualTo(70));
+        }
+
+        private static List<string> Ends(Client client)
+        {
+            var ends = new List<string>();
+            client.session.Disconnected += (_, reason, lost) => ends.Add($"{reason} {(lost ? "lost" : "left")}");
+            return ends;
+        }
+
         // A host can send anything. 0xC1 is never valid MessagePack.
         [Test]
         public void Garbage_Frame_From_Host_Disconnects_Without_Throwing()

@@ -221,6 +221,19 @@ namespace Artmann.Net
             }
         }
 
+        // The game replaced its world (it loaded another): the players who have the old one are sent away
+        // with NetDisconnectReason.OutOfSync, to join again. Those still waiting get the new one.
+        public void Resync()
+        {
+            foreach (var peer in _peers)
+            {
+                if (peer.hasWorld)
+                {
+                    peer.link.Close(NetDisconnectReason.OutOfSync);
+                }
+            }
+        }
+
         // A joined player, or null.
         public NetPlayer FindPlayer(int playerId)
         {

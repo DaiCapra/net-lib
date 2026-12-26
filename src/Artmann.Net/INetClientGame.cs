@@ -10,8 +10,10 @@ namespace Artmann.Net
         // The host's world, from ClientSession.LoadWorld. False when it can't load; the session ends then.
         bool OnSnapshot(byte[] snapshot);
 
-        // What changed on the host, in the order it was sent.
-        void OnUpdate(byte[] update);
+        // What changed on the host, in the order it was sent. False, or a throw, when it could not all be
+        // applied: this world no longer matches the host's, and the session ends as lost with
+        // NetDisconnectReason.OutOfSync. The game joins again if it wants to go on.
+        bool OnUpdate(byte[] update);
 
         // The host's answer to the command sent as this request. It comes after the update with its result.
         void OnReply(uint request, byte[] reply);

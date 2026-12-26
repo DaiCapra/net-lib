@@ -123,7 +123,8 @@ namespace Artmann.Net.Steam
                     break;
                 case ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_ClosedByPeer:
                     var reason = info.m_eEndReason - SteamLink.CloseReasonBase;
-                    if (reason >= (int)NetDisconnectReason.Kicked && reason <= (int)NetDisconnectReason.HostClosed)
+                    if (reason > (int)NetDisconnectReason.Unknown && reason <= byte.MaxValue
+                        && Enum.IsDefined(typeof(NetDisconnectReason), (byte)reason))
                     {
                         RemoteCloseReason = (NetDisconnectReason)reason;
                     }

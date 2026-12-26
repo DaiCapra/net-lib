@@ -334,7 +334,7 @@ namespace Artmann.Net
                     OnSnapshotPart(_frames.Decode<SnapshotPartMessage>(frame));
                     break;
                 case NetMessageKind.Update:
-                    _game.OnUpdate(_frames.BodyOf(frame));
+                    OnUpdate(_frames.BodyOf(frame));
                     break;
                 case NetMessageKind.Reply:
                     OnReply(_frames.Decode<ReplyMessage>(frame));
@@ -441,6 +441,27 @@ namespace Artmann.Net
             }
         }
 
+        // An update the game could not apply leaves its world unlike the host's, and every later update
+        // builds on it: the session ends, and the game joins again for a whole world.
+        private void OnUpdate(byte[] update)
+        {
+            bool applied;
+            try
+            {
+                applied = _game.OnUpdate(update);
+            }
+            catch (Exception e)
+            {
+                Log(LogLevel.Error, $"Update could not be applied: {e}");
+                applied = false;
+            }
+
+            if (!applied)
+            {
+                End(NetClientState.Disconnected, NetDisconnectReason.OutOfSync);
+            }
+        }
+
         private bool TryLoadSnapshot()
         {
             try
@@ -507,10 +528,11 @@ namespace Artmann.Net
             }
         }
 
-        private void End(NetClientState state)
+        // why: this end's own reason; without one, a dropped link's is what the host closed it with.
+        private void End(NetClientState state, NetDisconnectReason? why = null)
         {
             var lost = State == NetClientState.Joined && state == NetClientState.Disconnected;
-            var reason = state == NetClientState.Disconnected ? _link.RemoteCloseReason : NetDisconnectReason.Unknown;
+            var reason = why ?? (state == NetClientState.Disconnected ? _link.RemoteCloseReason : NetDisconnectReason.Unknown);
             _link.Close();
             _link = null;
             _hello = null;
