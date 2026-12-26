@@ -11,7 +11,7 @@ namespace Artmann.Net.Replication
     // its length and its bytes.
     public class Replicator
     {
-        private const byte Format = 1;
+        private const byte Format = 2;
 
         private readonly ILogger _logger;
         private readonly List<Section> _sections = new();
@@ -49,6 +49,13 @@ namespace Artmann.Net.Replication
         public int PendingRemovals => _sections.OfType<TableSection>().Sum(table => table.RemovalCount);
         public int PendingMessages => _messages.Count;
 
+        // Host: rows the last scan compared in the compared tables: its cost, which grows with the world.
+        public int LastScanRows => _sections.Sum(section => section.LastScanRows);
+
+        // Host: what finding the changes of one table or value has cost so far: rows compared, or times
+        // the value was hashed or written.
+        public long ChecksOf(string name) => _sectionsByName[name].Checks;
+
         // rowsPerUpdate: rows over it wait for later updates. 0 for no limit.
         public void Add(ITable table, int rowsPerUpdate = 0)
         {
@@ -74,10 +81,14 @@ namespace Artmann.Net.Replication
         }
 
         // State sent whole when it changed. hash: changes when the value does, so it isn't written just
-        // to compare it. always: sent with every update, which makes one every time.
-        public void AddValue(string name, Action<IBufferWriter<byte>> write, Action<ReadOnlySpan<byte>> read, bool always = false, Func<ulong> hash = null)
+        // to compare it. always: sent with every update, which makes one every time. onSignal: a scan
+        // looks at it only after a Signal, or when it scans everything.
+        public ReplicatedValue AddValue(string name, Action<IBufferWriter<byte>> write, Action<ReadOnlySpan<byte>> read, bool always = false,
+            Func<ulong> hash = null, bool onSignal = false)
         {
-            Add(new ValueSection(name, write, read, always, hash, _logger));
+            var value = new ReplicatedValue();
+            Add(new ValueSection(name, write, read, always, hash, onSignal, value, _logger));
+            return value;
         }
 
         public Channel<T> AddChannel<T>(string name, Action<T, IBufferWriter<byte>> write, Func<ReadOnlySpan<byte>, T> read)
@@ -268,6 +279,47 @@ namespace Artmann.Net.Replication
             var isFine = from == _applied || Fail($"Version gap: expected an update from {_applied}, got one from {from}.");
             _applied = to;
             return Read(reader, apply: true) && isFine;
+        }
+
+        // For diagnostics: the versions an update goes from and to. False when it isn't an update.
+        public static bool TryReadVersions(ReadOnlySpan<byte> update, out ulong from, out ulong to)
+        {
+            var reader = new WireReader(update);
+            var isUpdate = reader.ReadVarint() == Format;
+            from = reader.ReadVarint();
+            to = reader.ReadVarint();
+            return isUpdate && !reader.Failed;
+        }
+
+        // For diagnostics: the tables, values and messages in an update, in its order, without applying it.
+        // Null when it can't be read.
+        public static IReadOnlyList<UpdatePart> PartsOf(ReadOnlySpan<byte> update)
+        {
+            var reader = new WireReader(update);
+            if (reader.ReadVarint() != Format)
+            {
+                return null;
+            }
+
+            // The versions.
+            reader.ReadVarint();
+            reader.ReadVarint();
+            var names = new NameTable();
+            names.Read(ref reader);
+            var sections = reader.ReadVarint();
+            var messages = reader.ReadVarint();
+            var parts = new List<UpdatePart>();
+            for (var left = sections + messages; left > 0 && !reader.Failed; left--)
+            {
+                if (!names.TryGet(reader.ReadVarint(), out var name))
+                {
+                    return null;
+                }
+
+                parts.Add(new UpdatePart(name, reader.ReadBlock().Length, IsMessage: (ulong)parts.Count >= sections));
+            }
+
+            return reader.Failed || !reader.IsAtEnd ? null : parts;
         }
 
         // Twice over the same bytes: first to check them, then to apply them.

@@ -30,7 +30,8 @@ namespace Artmann.Net.Replication
         // Client.
         public Action<ulong, T> Added { get; set; }
 
-        // Client: the old item, then the new one.
+        // Client: the old item, then the new one. An item that was removed and another added under its id
+        // is told as Removed and Added.
         public Action<ulong, T, T> Changed { get; set; }
 
         // Client.
@@ -40,6 +41,8 @@ namespace Artmann.Net.Replication
         public Action Applied { get; set; }
 
         public int LastScanRows => Table.LastScanRows;
+
+        public bool ComparesAll => Table.ComparesAll;
 
         public void Touch(ulong id) => Table.Touch(id);
 
@@ -78,6 +81,15 @@ namespace Artmann.Net.Replication
             var item = _read(parts.Bytes(0));
             var items = _items();
             var old = items[id];
+            if (parts.IsWhole)
+            {
+                items.Remove(id);
+                Removed?.Invoke(id, old);
+                items[id] = item;
+                Added?.Invoke(id, item);
+                return;
+            }
+
             items[id] = item;
             Changed?.Invoke(id, old, item);
         }

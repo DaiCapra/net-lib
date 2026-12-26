@@ -32,6 +32,12 @@ namespace Artmann.Net.Replication
         {
             _ids.Clear();
             _table.Scan(version, all, _ids);
+            if (_table is ComparedTable compared)
+            {
+                LastScanRows = compared.LastScanRows;
+                Checks += LastScanRows;
+            }
+
             foreach (var id in _ids)
             {
                 _removals.Add(id, version);
@@ -69,7 +75,8 @@ namespace Artmann.Net.Replication
             _table.Prune(oldest);
         }
 
-        // The rows by id, then the removed ids. Ids are written as the step from the one before.
+        // The removed ids, then the rows by id: a new row may stand where a removed one stood. Ids are written as the
+        // step from the one before.
         public override bool Write(Reader reader, ulong upTo, IBufferWriter<byte> into)
         {
             var rows = _readers[reader];
@@ -93,8 +100,6 @@ namespace Artmann.Net.Replication
                 return false;
             }
 
-            Wire.WriteVarint(into, (ulong)count);
-            into.Write(_rows.WrittenSpan);
             Wire.WriteVarint(into, (ulong)kept);
             _removed.Sort();
             var previous = 0UL;
@@ -104,6 +109,8 @@ namespace Artmann.Net.Replication
                 previous = id;
             }
 
+            Wire.WriteVarint(into, (ulong)count);
+            into.Write(_rows.WrittenSpan);
             return true;
         }
 
@@ -190,11 +197,9 @@ namespace Artmann.Net.Replication
             for (var left = reader.ReadVarint(); left > 0 && !reader.Failed; left--)
             {
                 id += reader.ReadVarint();
-                var header = reader.ReadVarint();
-                var row = reader.ReadBytes(header >> 1);
                 if (apply)
                 {
-                    isFine &= ApplyRow(id, (header & 1) != 0, row);
+                    isFine &= RemoveRow(id);
                 }
             }
 
@@ -202,9 +207,11 @@ namespace Artmann.Net.Replication
             for (var left = reader.ReadVarint(); left > 0 && !reader.Failed; left--)
             {
                 id += reader.ReadVarint();
+                var header = reader.ReadVarint();
+                var row = reader.ReadBytes(header >> 1);
                 if (apply)
                 {
-                    isFine &= RemoveRow(id);
+                    isFine &= ApplyRow(id, (header & 1) != 0, row);
                 }
             }
 

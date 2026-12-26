@@ -28,7 +28,7 @@ namespace Artmann.Net.Replication
         // Client: only for a row it has.
         void Removed(ulong id);
 
-        // Client: after the rows and removals of one update.
+        // Client: after the removals and rows of one update. The removals come first.
         void Applied()
         {
         }

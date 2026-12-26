@@ -9,6 +9,11 @@ namespace Artmann.Net.Replication
         private readonly NameTable _names;
         private readonly ArrayBufferWriter<byte> _bytes = new();
 
+        // The bytes of the parts with a hash written since the last scan, so such a part is made once
+        // however many readers get it.
+        private readonly ArrayBufferWriter<byte> _kept = new();
+        private int _round;
+
         private RowStamp _row;
 
         // Null while comparing.
@@ -21,6 +26,7 @@ namespace Artmann.Net.Replication
         private bool _isOpen;
         private bool _hasHash;
         private ulong _hash;
+        private bool _isKept;
         private bool _found;
 
         internal PartWriter(NameTable names)
@@ -43,7 +49,21 @@ namespace Artmann.Net.Replication
             _hasHash = true;
             _hash = hash;
             into = _bytes;
-            return _into != null && IsWanted(_row.parts[_part]);
+            ref var part = ref _row.parts[_part];
+            if (_into == null || !IsWanted(part))
+            {
+                return false;
+            }
+
+            _isKept = part.keptRound == _round && part.keptHash == hash;
+            return !_isKept;
+        }
+
+        // A scan begins: the bytes kept for the last one's readers go.
+        internal void StartScan()
+        {
+            _round++;
+            _kept.ResetWrittenCount();
         }
 
         internal void StartCompare(RowStamp row, ulong version)
@@ -131,6 +151,7 @@ namespace Artmann.Net.Replication
             part.seen = true;
             _isOpen = true;
             _hasHash = false;
+            _isKept = false;
             _bytes.ResetWrittenCount();
         }
 
@@ -154,7 +175,12 @@ namespace Artmann.Net.Replication
             if (isWritten)
             {
                 Wire.WriteVarint(_into, (ulong)_names.IndexOf(part.name) << 1);
-                Wire.WriteBlock(_into, _bytes.WrittenSpan);
+                if (_hasHash && !_isKept)
+                {
+                    Keep(ref part);
+                }
+
+                Wire.WriteBlock(_into, _hasHash ? _kept.WrittenSpan.Slice(part.keptStart, part.keptLength) : _bytes.WrittenSpan);
                 _found = true;
                 _row.stale |= isChanged;
             }
@@ -165,6 +191,15 @@ namespace Artmann.Net.Replication
                 part.gone = false;
                 _found = true;
             }
+        }
+
+        private void Keep(ref PartStamp part)
+        {
+            part.keptRound = _round;
+            part.keptHash = _hash;
+            part.keptStart = _kept.WrittenCount;
+            part.keptLength = _bytes.WrittenCount;
+            _kept.Write(_bytes.WrittenSpan);
         }
 
         private bool IsWanted(in PartStamp part) => _whole || part.version > _since;

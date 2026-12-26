@@ -49,6 +49,10 @@ namespace Artmann.Net.Replication
         // Rows the last scan compared: its cost.
         public int LastScanRows { get; private set; }
 
+        // Host: the next scan compares every row anyway, so there is no need to look for rows to touch.
+        // Always so without readers.
+        public bool ComparesAll => _compareAll || _sweep == 1;
+
         // Host: the next scan compares this row, which may be new or gone.
         public void Touch(ulong id)
         {
@@ -67,6 +71,7 @@ namespace Artmann.Net.Replication
         void ITable.Scan(ulong version, bool all, List<ulong> removed)
         {
             LastScanRows = 0;
+            _writer.StartScan();
             _compareAll |= all || _sweep == 1;
             if (_compareAll)
             {

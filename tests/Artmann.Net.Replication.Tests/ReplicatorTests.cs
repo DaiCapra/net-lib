@@ -212,6 +212,22 @@ namespace Artmann.Net.Replication.Tests
             Assert.That(client.calls, Is.EqualTo(new[] { "removed 1 a", "applied" }));
         }
 
+        // A new row may stand where a removed one stood.
+        [Test]
+        public void Removed_Row_Goes_Before_A_New_One_Comes()
+        {
+            var host = new SmallGame();
+            var client = new SmallGame();
+            host.items[5] = "a";
+            host.Join(0, client);
+            host.items.Remove(5);
+            host.items[2] = "b";
+
+            host.Round(client);
+
+            Assert.That(client.calls, Is.EqualTo(new[] { "removed 5 a", "added 2 b", "applied" }));
+        }
+
         [Test]
         public void Row_That_Came_And_Went_Is_Never_Sent()
         {
@@ -366,7 +382,7 @@ namespace Artmann.Net.Replication.Tests
 
             Assert.That(client.calls, Is.EqualTo(new[]
             {
-                "changed 5 e e2", "added 9 i", "removed 1 a", "applied", "weather rain", "chat one", "chat two",
+                "removed 1 a", "changed 5 e e2", "added 9 i", "applied", "weather rain", "chat one", "chat two",
             }));
         }
 
@@ -435,6 +451,96 @@ namespace Artmann.Net.Replication.Tests
             host.Scan();
 
             Assert.That(writes, Is.EqualTo(2));
+        }
+
+        [Test]
+        public void Value_On_Signal_Is_Looked_At_Only_After_One()
+        {
+            var text = "a";
+            var received = new List<string>();
+            var host = new Replicator();
+            var client = new Replicator();
+            var value = host.AddValue("text", into => Codec.Write(text, into), null, onSignal: true);
+            client.AddValue("text", null, bytes => received.Add(Codec.Read(bytes)));
+            client.Start(host.Join(0));
+            var checks = host.ChecksOf("text");
+            text = "b";
+            host.Scan();
+            Assert.That(host.Write(0), Is.Null);
+            Assert.That(host.ChecksOf("text"), Is.EqualTo(checks));
+
+            value.Signal();
+            host.Scan();
+            client.Apply(host.Write(0));
+
+            Assert.That(received, Is.EqualTo(new[] { "b" }));
+            Assert.That(host.ChecksOf("text"), Is.EqualTo(checks + 1));
+        }
+
+        // Another world: neither a signal nor the hash tells of what differs in it.
+        [Test]
+        public void Scan_Of_All_Looks_At_Every_Value()
+        {
+            var text = "a";
+            var host = new Replicator();
+            host.AddValue("hashed", into => Codec.Write(text, into), null, hash: () => 1);
+            host.AddValue("signaled", into => Codec.Write(text, into), null, onSignal: true);
+            host.Join(0);
+            text = "b";
+
+            host.Scan(all: true);
+
+            Assert.That(Replicator.PartsOf(host.Write(0)).Select(part => part.Name), Is.EqualTo(new[] { "hashed", "signaled" }));
+        }
+
+        [Test]
+        public void Checks_Count_The_Rows_Of_Every_Table()
+        {
+            var host = new SmallGame();
+            host.items[1] = "a";
+            host.items[2] = "b";
+            host.things.Set(1, "part", "t");
+            host.Join(0, new SmallGame());
+            var checks = host.replicator.ChecksOf("items");
+
+            host.replicator.Scan();
+
+            Assert.That(host.replicator.LastScanRows, Is.EqualTo(3));
+            Assert.That(host.replicator.ChecksOf("items"), Is.EqualTo(checks + 2));
+        }
+
+        [Test]
+        public void Parts_Of_An_Update_Are_Named_With_Their_Sizes()
+        {
+            var host = new SmallGame();
+            host.Join(0, new SmallGame());
+            host.weather = "rain";
+            host.chat.Send("hello");
+            host.replicator.Scan();
+            var update = host.replicator.Write(0);
+
+            Assert.That(Replicator.PartsOf(update), Is.EqualTo(new[] { new UpdatePart("weather", 4, false), new UpdatePart("chat", 5, true) }));
+            Assert.That(Replicator.PartsOf(update.AsSpan(0, update.Length - 1)), Is.Null);
+        }
+
+        [Test]
+        public void Versions_Of_An_Update_Follow_Each_Other()
+        {
+            var host = new SmallGame();
+            var joined = host.replicator.Join(0);
+            host.weather = "rain";
+            host.replicator.Scan();
+            var first = host.replicator.Write(0);
+            host.weather = "snow";
+            host.replicator.Scan();
+            var second = host.replicator.Write(0);
+
+            Assert.That(Replicator.TryReadVersions(first, out var from, out var to), Is.True);
+            Assert.That(from, Is.EqualTo(joined));
+            Assert.That(to, Is.GreaterThan(from));
+            Assert.That(Replicator.TryReadVersions(second, out var next, out _), Is.True);
+            Assert.That(next, Is.EqualTo(to));
+            Assert.That(Replicator.TryReadVersions(first.AsSpan(0, 1), out _, out _), Is.False);
         }
 
         [Test]

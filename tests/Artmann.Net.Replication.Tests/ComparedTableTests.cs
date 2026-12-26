@@ -209,6 +209,33 @@ namespace Artmann.Net.Replication.Tests
         }
 
         [Test]
+        public void Item_Added_Under_A_Removed_Id_Is_Told_As_Both()
+        {
+            var host = Host(sweep: 1, rows: 1, out var client);
+            host.items.Remove(1);
+            host.replicator.Scan();
+            host.items[1] = "new";
+
+            host.Round(client);
+
+            Assert.That(client.calls, Is.EqualTo(new[] { "removed 1 0", "added 1 new", "applied" }));
+            Assert.That(client.items[1], Is.EqualTo("new"));
+        }
+
+        [Test]
+        public void Table_Says_When_A_Touch_Is_Wasted()
+        {
+            var host = new SmallGame(itemSweep: 0);
+            Assert.That(host.itemTable.ComparesAll, Is.True, "no readers");
+
+            host.Join(0, new SmallGame());
+            Assert.That(host.itemTable.ComparesAll, Is.False, "scanned");
+
+            host.itemTable.Signal();
+            Assert.That(host.itemTable.ComparesAll, Is.True, "signaled");
+        }
+
+        [Test]
         public void Item_With_A_Hash_Is_Written_Only_To_Be_Sent()
         {
             var writes = 0;
@@ -233,6 +260,48 @@ namespace Artmann.Net.Replication.Tests
 
             Assert.That(writes, Is.EqualTo(1));
             Assert.That(copy, Is.EqualTo(new Dictionary<ulong, string> { [1] = "c", [2] = "b" }));
+        }
+
+        [Test]
+        public void Item_With_A_Hash_Is_Written_Once_For_All_Readers()
+        {
+            var writes = 0;
+            var items = new Dictionary<ulong, string> { [1] = "a", [2] = "b" };
+            var host = new Replicator();
+            host.AddMap("items", () => items, (item, into) =>
+            {
+                writes++;
+                Codec.Write(item, into);
+            }, Codec.Read, hash: item => (ulong)item[0]);
+            var copies = new List<Dictionary<ulong, string>>();
+            var clients = new List<Replicator>();
+            for (var i = 0; i < 3; i++)
+            {
+                var copy = new Dictionary<ulong, string>(items);
+                var client = new Replicator();
+                client.AddMap("items", () => copy, Codec.Write, Codec.Read);
+                client.Start(host.Join(i));
+                copies.Add(copy);
+                clients.Add(client);
+            }
+
+            for (var round = 0; round < 2; round++)
+            {
+                writes = 0;
+                items[1] = $"{round} first";
+                items[2] = $"{round} second";
+                host.Scan();
+                for (var i = 0; i < 3; i++)
+                {
+                    // Changed after the first reader's update: the others get it as it is now.
+                    items[2] = i == 0 ? items[2] : "third";
+                    clients[i].Apply(host.Write(i));
+                }
+
+                Assert.That(writes, Is.EqualTo(3));
+                Assert.That(copies.Select(copy => copy[1]), Is.All.EqualTo($"{round} first"));
+                Assert.That(copies.Select(copy => copy[2]), Is.EqualTo(new[] { $"{round} second", "third", "third" }));
+            }
         }
 
         private static SmallGame Host(int sweep, int rows, out SmallGame client)

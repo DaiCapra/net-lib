@@ -25,5 +25,11 @@ namespace Artmann.Net.Replication
         // Kept after the part is gone, for the readers that had it.
         public bool gone;
         public bool seen;
+
+        // Where PartWriter keeps the bytes it wrote for the first reader.
+        public int keptRound;
+        public ulong keptHash;
+        public int keptStart;
+        public int keptLength;
     }
 }

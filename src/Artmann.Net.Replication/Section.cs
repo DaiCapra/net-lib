@@ -12,6 +12,12 @@ namespace Artmann.Net.Replication
 
         public string Name { get; }
 
+        // Host: rows the last scan compared. 0 for a value.
+        public int LastScanRows { get; protected set; }
+
+        // Host: rows compared, or times the value was hashed or written, in all scans.
+        public long Checks { get; protected set; }
+
         public abstract void Scan(ulong version, bool all);
 
         public virtual void Join(Reader reader)

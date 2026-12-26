@@ -10,6 +10,8 @@ namespace Artmann.Net.Replication
         private readonly Action<ReadOnlySpan<byte>> _read;
         private readonly Func<ulong> _hash;
         private readonly bool _always;
+        private readonly bool _onSignal;
+        private readonly ReplicatedValue _value;
         private readonly ILogger _logger;
 
         private ArrayBufferWriter<byte> _bytes = new();
@@ -19,20 +21,30 @@ namespace Artmann.Net.Replication
         // 0: not scanned yet.
         private ulong _version;
 
-        public ValueSection(string name, Action<IBufferWriter<byte>> write, Action<ReadOnlySpan<byte>> read, bool always, Func<ulong> hash, ILogger logger)
+        public ValueSection(string name, Action<IBufferWriter<byte>> write, Action<ReadOnlySpan<byte>> read, bool always, Func<ulong> hash,
+            bool onSignal, ReplicatedValue value, ILogger logger)
             : base(name)
         {
             _write = write;
             _read = read;
             _always = always;
             _hash = hash;
+            _onSignal = onSignal;
+            _value = value;
             _logger = logger;
         }
 
         public override void Scan(ulong version, bool all)
         {
+            var isForced = _value.TakeSignal() || all;
+            if (_onSignal && !isForced)
+            {
+                return;
+            }
+
+            Checks++;
             var hash = _hash?.Invoke() ?? 0;
-            if (_hash != null && _version != 0 && hash == _lastHash)
+            if (_hash != null && !isForced && hash == _lastHash)
             {
                 return;
             }
