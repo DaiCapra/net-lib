@@ -1,9 +1,11 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Artmann.Net.Server
 {
     // bans.json: the addresses the server refuses. Written on every change, so a ban lasts
-    // into the next start. No file until the first ban.
+    // into the next start. No file until the first ban. Read at the start only: a hand edit made while the server
+    // runs is lost with the next change.
     public class BanFile : INetBans
     {
         public const string FileName = "bans.json";
@@ -32,9 +34,14 @@ namespace Artmann.Net.Server
             {
                 var contents = (File.Exists(path) ? JsonFiles.Read<Contents>(path) : null) ?? new Contents();
                 contents.addresses ??= new List<string>();
+                if (contents.addresses.Any(string.IsNullOrWhiteSpace))
+                {
+                    throw new FormatException("an address is null or empty");
+                }
+
                 return new BanFile(path, contents);
             }
-            catch (JsonException e)
+            catch (Exception e) when (e is JsonException or FormatException)
             {
                 throw new ServerConfigException($"{FileName} can't be read: {e.Message}");
             }
@@ -84,6 +91,8 @@ namespace Artmann.Net.Server
             }
         }
 
+        // A misspelt key must not quietly let everyone in.
+        [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
         private class Contents
         {
             public List<string> addresses = new();

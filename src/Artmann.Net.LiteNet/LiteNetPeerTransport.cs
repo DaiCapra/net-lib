@@ -7,12 +7,18 @@ namespace Artmann.Net.LiteNet
     // it polls; messages go over ChannelStripes.
     public class LiteNetPeerTransport : ITransport, IFrameSender
     {
+        // The queue holds a whole world, sent at once, and this much more.
+        private const int QueueRoomBytes = 64 * 1024 * 1024;
+
         private readonly NetPeer _peer;
         private readonly ChannelStripes _stripes;
+        private readonly SendWatch _watch;
         private bool _disconnected;
 
-        public LiteNetPeerTransport(NetPeer peer, int maxMessageBytes)
+        // maxWorldBytes: the largest world that may wait to be sent (NetLimits.maxSnapshotBytes).
+        public LiteNetPeerTransport(NetPeer peer, int maxMessageBytes, int maxWorldBytes = PartAssembly.MaxBytes)
         {
+            _watch = new SendWatch(((long)maxWorldBytes + QueueRoomBytes) / LiteNetSocket.PacketBytes);
             _peer = peer;
             _stripes = new ChannelStripes(maxMessageBytes);
         }
@@ -28,8 +34,30 @@ namespace Artmann.Net.LiteNet
         {
             if (!_disconnected)
             {
+                _watch.Look(QueuedPackets(), Environment.TickCount64);
                 _stripes.Send(message, this);
+                _watch.Sent(QueuedPackets());
             }
+        }
+
+        // Closes the link when the player has stopped taking what is sent: LiteNetLib would queue it without end.
+        internal void CheckQueue()
+        {
+            if (!_disconnected && _watch.Look(QueuedPackets(), Environment.TickCount64))
+            {
+                Close();
+            }
+        }
+
+        private long QueuedPackets()
+        {
+            var count = 0L;
+            for (byte channel = 0; channel < ChannelStripes.Channels; channel++)
+            {
+                count += _peer.GetPacketsCountInReliableQueue(channel, ordered: true);
+            }
+
+            return count;
         }
 
         public bool TryReceive([NotNullWhen(true)] out byte[]? message)

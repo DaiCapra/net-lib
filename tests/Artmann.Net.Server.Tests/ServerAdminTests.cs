@@ -166,6 +166,118 @@ namespace Artmann.Net.Server.Tests
             Frames(() => isKeyRefused);
         }
 
+        // The key tells who it is, not the name they were promoted with.
+        [TestCase("Bobby")]
+        [TestCase("Bob")]
+        public void Demote_Of_A_Renamed_Admin_Takes_Their_Key(string who)
+        {
+            var other = Join("Sam");
+            PromotedKey(other, "Sam");
+            var key = PromotedKey(Join("Bob"), "Bob");
+            var renamed = Join("Bobby");
+            renamed.LoginAdminKey(key);
+            Frames(() => renamed.IsAdmin);
+            Admin.Execute("kick", "Bob");
+            Frames(() => game.Session.Players.Count == 2);
+
+            Assert.That(Admin.Execute("demote", who).ok, Is.True);
+            Frames(() => !renamed.IsAdmin);
+
+            Assert.That(AdminFile.Load(folder).Admins.Select(entry => entry.name), Is.EqualTo(new[] { "Sam" }));
+            Assert.That(other.IsAdmin, Is.True);
+        }
+
+        [Test]
+        public void Promoting_On_A_Later_Join_Replaces_The_Key()
+        {
+            var first = Join("Bob");
+            var key = PromotedKey(first, "Bob");
+            first.Disconnect();
+            Frames(() => game.Session.Players.Count == 0);
+            var again = Join("Bob");
+            again.LoginAdminKey(key);
+            Frames(() => again.IsAdmin);
+
+            var newKey = PromotedKey(again, "Bob");
+
+            Assert.That(AdminFile.Load(folder).Keys.Single(), Is.EqualTo(newKey).And.Not.EqualTo(key));
+        }
+
+        // One is admin by the password: only the name tells their entry, and the other is on with theirs.
+        [Test]
+        public void Demote_Leaves_Another_Admin_Of_The_Same_Name()
+        {
+            var promoted = Join("Bob");
+            var key = PromotedKey(promoted, "Bob");
+            var byPassword = Join("bob");
+            byPassword.LoginAdmin(AdminPassword);
+            Frames(() => byPassword.IsAdmin);
+
+            var byName = Admin.Execute("demote", "Bob");
+            Assert.That(byName.ok, Is.False);
+            Assert.That(byName.message, Does.Contain($"{promoted.PlayerId}, {byPassword.PlayerId}"));
+
+            Assert.That(Admin.Execute("demote", byPassword.PlayerId.ToString()).ok, Is.True);
+            Frames(() => !byPassword.IsAdmin);
+            Assert.That(promoted.IsAdmin, Is.True);
+            Assert.That(AdminFile.Load(folder).Keys.Single(), Is.EqualTo(key));
+        }
+
+        [TestCase("kick")]
+        [TestCase("ban")]
+        [TestCase("promote")]
+        public void Name_That_Two_Players_Have_Is_Refused_With_Their_Ids(string command)
+        {
+            var first = Join("Bob");
+            var second = Join("bob");
+
+            var result = Admin.Execute(command, "Bob");
+
+            Assert.That(result.ok, Is.False);
+            Assert.That(result.message, Does.Contain($"{first.PlayerId}, {second.PlayerId}"));
+            Assert.That(setup.bans.Addresses, Is.Empty);
+            Assert.That(setup.admins.Admins, Is.Empty);
+        }
+
+        [Test]
+        public void Id_Works_Whatever_Others_Are_Called()
+        {
+            var first = Join("Ann");
+            Join(first.PlayerId.ToString());
+
+            Assert.That(Admin.Execute("kick", first.PlayerId.ToString()).message, Is.EqualTo("Kicked Ann."));
+        }
+
+        // As a player in the game can send it.
+        [TestCase("kick")]
+        [TestCase("ban")]
+        [TestCase("demote")]
+        public void Empty_Name_Is_Nobody(string command)
+        {
+            Join("");
+
+            Assert.That(Admin.Run(1, command, null).ok, Is.False);
+            Assert.That(Admin.Run(1, command, " ").ok, Is.False);
+            Assert.That(setup.bans.Addresses, Is.Empty);
+        }
+
+        // The file would be refused at the next start.
+        [Test]
+        public void Player_Without_A_Name_Is_Not_Promoted()
+        {
+            var client = Join("");
+
+            Assert.That(Admin.Execute("promote", client.PlayerId.ToString()).ok, Is.False);
+            Assert.That(setup.admins.Admins, Is.Empty);
+        }
+
+        [Test]
+        public void Command_In_Capitals_Runs()
+        {
+            Assert.That(Admin.Execute("PLAYERS", null).message, Is.EqualTo("Nobody is on."));
+            Assert.That(Admin.Execute("Mode", "Up").message, Is.EqualTo("Did mode."));
+        }
+
         [Test]
         public void Demote_Of_Nobody_Is_Refused()
         {
@@ -220,6 +332,16 @@ namespace Artmann.Net.Server.Tests
         public void Only_Some_Commands_Run_From_The_Game(string command, bool isAllowed)
         {
             Assert.That(Admin.Run(1, command, null).ok, Is.EqualTo(isAllowed));
+        }
+
+        // Promotes the player and gives the key their game got.
+        private byte[] PromotedKey(ClientSession client, string name)
+        {
+            byte[] key = null;
+            client.AdminChanged += state => key = state.key ?? key;
+            Assert.That(Admin.Execute("promote", name).ok, Is.True);
+            Frames(() => key != null);
+            return key;
         }
 
         private ServerAdmin Admin => server.Admin;

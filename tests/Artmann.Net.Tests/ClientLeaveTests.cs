@@ -127,6 +127,30 @@ namespace Artmann.Net.Tests
             Assert.That(_errors, Is.Empty);
         }
 
+        // The later link wins: the one opened inside is closed, not lost.
+        [Test]
+        public void Connecting_Inside_The_Leave_Of_A_Connect_Closes_That_Link()
+        {
+            ConnectToHost();
+            Pump(5);
+            var inner = OpenLink();
+            var isInner = false;
+            _session.Disconnected += (_, _, _) =>
+            {
+                Assert.That(isInner, Is.False, "told of once");
+                isInner = true;
+                _session.Connect(inner, new HelloMessage { protocol = NetProtocol.Version, name = "Inner" }, "");
+            };
+
+            ConnectToHost();
+            Pump(5);
+
+            Assert.That(isInner, Is.True);
+            Assert.That(inner.IsConnected, Is.False);
+            Assert.That(_session.State, Is.EqualTo(NetClientState.Joined));
+            Assert.That(host.Players.Last().name, Is.EqualTo("Client"));
+        }
+
         public void Log(LogLevel level, string message)
         {
             _errors.Add(message);

@@ -49,7 +49,10 @@ namespace Artmann.Net
 
         public void Stop()
         {
-            _accepted.Clear();
+            while (_accepted.TryDequeue(out var link))
+            {
+                link.Close();
+            }
         }
     }
 }

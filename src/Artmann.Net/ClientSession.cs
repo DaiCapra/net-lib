@@ -137,6 +137,13 @@ namespace Artmann.Net
         public void Connect(ITransport link, HelloMessage hello, string password)
         {
             Disconnect();
+
+            // The game connected from inside Disconnected: this call replaces that link too.
+            if (_link != null)
+            {
+                DropLink(NetDisconnectReason.Unknown);
+            }
+
             _link = link;
             _sinceSnapshotProgress = 0f;
             State = NetClientState.Connecting;
@@ -165,6 +172,11 @@ namespace Artmann.Net
 
             var link = _link;
             _sinceSnapshotProgress += deltaSeconds;
+            if (State == NetClientState.Joined)
+            {
+                _sinceHostFrame += deltaSeconds;
+            }
+
             ReadFrames();
             if (_link != link)
             {
@@ -174,7 +186,7 @@ namespace Artmann.Net
             if (State == NetClientState.Joined)
             {
                 // After reading: a client hitch with frames already waiting is not a silent host.
-                WatchForSilence(deltaSeconds);
+                WatchForSilence();
                 if (_link != link)
                 {
                     return;
@@ -188,7 +200,7 @@ namespace Artmann.Net
         }
 
         // Hands the host's world to the game (INetClientGame.OnSnapshot), then what arrived since.
-        // False when the world could not load; the session is ended then.
+        // False when the world could not load, or the session ended on what arrived since; it is ended then.
         public bool LoadWorld()
         {
             if (State != NetClientState.Ready)
@@ -222,6 +234,11 @@ namespace Artmann.Net
             for (var i = 0; i < _held.Count; i++)
             {
                 Handle(_held[i]);
+            }
+
+            if (_link != link)
+            {
+                return false;
             }
 
             _held.Clear();
@@ -565,9 +582,8 @@ namespace Artmann.Net
             }
         }
 
-        private void WatchForSilence(float deltaSeconds)
+        private void WatchForSilence()
         {
-            _sinceHostFrame += deltaSeconds;
             if (!IsHostSilent && _sinceHostFrame >= _limits.hostSilentAfter)
             {
                 IsHostSilent = true;
@@ -581,7 +597,15 @@ namespace Artmann.Net
         {
             var lost = State == NetClientState.Joined && state == NetClientState.Disconnected;
             var reason = why ?? (state == NetClientState.Disconnected ? _link.RemoteCloseReason : NetDisconnectReason.Unknown);
-            _link.Close(why ?? NetDisconnectReason.Unknown);
+            DropLink(why ?? NetDisconnectReason.Unknown);
+            State = state;
+            Disconnected?.Invoke(Refusal, reason, lost);
+        }
+
+        // Closes the link and forgets what belonged to it.
+        private void DropLink(NetDisconnectReason reason)
+        {
+            _link.Close(reason);
             _link = null;
             _hello = null;
             _password = null;
@@ -599,8 +623,6 @@ namespace Artmann.Net
             _held.Clear();
             _sinceHostFrame = 0f;
             IsHostSilent = false;
-            State = state;
-            Disconnected?.Invoke(Refusal, reason, lost);
         }
 
         private void Log(LogLevel level, string message)

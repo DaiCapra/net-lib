@@ -48,24 +48,34 @@ namespace Artmann.Net.Steam
             while (count == BatchSize);
         }
 
-        // Always gives the message back to Steam. A frame longer than ours can't be one of ours.
+        // Always gives the message back to Steam.
         private void Deliver(IntPtr message, SteamLink? link)
         {
-            if (link != null)
+            try
             {
-                var size = Marshal.ReadInt32(message, _sizeOffset);
-                if (size > _frame.Length)
+                if (link != null)
                 {
-                    link.Close();
-                }
-                else
-                {
-                    Marshal.Copy(Marshal.ReadIntPtr(message, _dataOffset), _frame, 0, size);
-                    link.OnFrame(_frame, size);
+                    HandOver(message, link);
                 }
             }
+            finally
+            {
+                SteamNetworkingMessage_t.Release(message);
+            }
+        }
 
-            SteamNetworkingMessage_t.Release(message);
+        // An empty frame, or one longer than ours, can't be one of ours. An empty one has no data to copy from.
+        private void HandOver(IntPtr message, SteamLink link)
+        {
+            var size = Marshal.ReadInt32(message, _sizeOffset);
+            if (size <= 0 || size > _frame.Length)
+            {
+                link.Close();
+                return;
+            }
+
+            Marshal.Copy(Marshal.ReadIntPtr(message, _dataOffset), _frame, 0, size);
+            link.OnFrame(_frame, size);
         }
 
         private static int OffsetOf(string field)

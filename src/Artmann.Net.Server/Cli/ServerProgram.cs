@@ -4,7 +4,10 @@ namespace Artmann.Net.Server
 {
     // The server's command line. It runs the server; the other commands talk to a running one.
     //
-    //   return new ServerProgram<MyConfig> { id = "mygame", title = "My Game", run = Run }.CommandLine().Parse(args).Invoke();
+    //   var parsing = new ParserConfiguration { ResponseFileTokenReplacer = null };
+    //   return new ServerProgram<MyConfig> { id = "mygame", title = "My Game", run = Run }.CommandLine().Parse(args, parsing).Invoke();
+    //
+    // Without that configuration an argument that starts with '@', like a player's name, is read as a file of arguments.
     public class ServerProgram<TConfig> where TConfig : ServerConfig, new()
     {
         private const int Success = 0;
@@ -83,21 +86,23 @@ namespace Artmann.Net.Server
 
         private string Folder(ParseResult result)
         {
-            return Path.GetFullPath(result.GetValue(_data)!);
+            return AdminAddress.FullPathOf(result.GetValue(_data)!);
         }
 
         private int Run(string folder)
         {
-            if (AdminClient.IsRunning(id, folder))
-            {
-                Console.Error.WriteLine($"A server already runs on {folder}.");
-                return Failure;
-            }
-
             TConfig? config = null;
             try
             {
                 Directory.CreateDirectory(folder);
+                using var folderLock = DataFolderLock.Take(folder);
+
+                // One that didn't take the lock: an older version, or a game that runs its server without this class.
+                if (AdminClient.IsRunning(id, folder))
+                {
+                    throw new ServerConfigException($"A server already runs on {folder}.");
+                }
+
                 config = LoadConfig(folder);
                 var setup = new ServerSetup
                 {
@@ -138,6 +143,8 @@ namespace Artmann.Net.Server
         {
             try
             {
+                var bans = BanFile.Load(folder);
+                var admins = AdminFile.Load(folder);
                 if (!File.Exists(Path.Combine(folder, ServerConfigFile.FileName)))
                 {
                     Console.WriteLine($"No {ServerConfigFile.FileName} in {folder} yet. The first run writes it with the defaults.");
@@ -145,8 +152,6 @@ namespace Artmann.Net.Server
                 }
 
                 var result = ServerConfigFile.Load<TConfig>(folder);
-                var bans = BanFile.Load(folder);
-                var admins = AdminFile.Load(folder);
                 Console.WriteLine($"{ServerConfigFile.FileName} is fine. {bans.Addresses.Count} banned addresses, {admins.Admins.Count} promoted admins.");
                 if (result.defaulted.Count > 0)
                 {

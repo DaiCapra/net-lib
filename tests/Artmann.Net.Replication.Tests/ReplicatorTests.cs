@@ -4,10 +4,13 @@ namespace Artmann.Net.Replication.Tests
 {
     public class ReplicatorTests
     {
-        [TestCase(1)]
-        [TestCase(2)]
-        [TestCase(3)]
-        public void Clients_Converge_After_Random_Edits(int seed)
+        [TestCase(1, false)]
+        [TestCase(2, false)]
+        [TestCase(3, false)]
+        [TestCase(1, true)]
+        [TestCase(2, true)]
+        [TestCase(3, true)]
+        public void Clients_Converge_After_Random_Edits(int seed, bool isThrowing)
         {
             var random = new Random(seed);
             var host = new SmallGame(unitsPerUpdate: 2, itemSweep: 4, thingsPerUpdate: 3);
@@ -26,13 +29,13 @@ namespace Artmann.Net.Replication.Tests
                 }
 
                 // Readers skip rounds, and edits land between the scan and the write.
-                host.replicator.Scan();
+                Try(host, isThrowing && random.Next(4) == 0, () => host.replicator.Scan());
                 Edit(host, random);
                 for (var i = 0; i < (round < 100 ? 1 : 2); i++)
                 {
                     if (random.Next(3) > 0)
                     {
-                        host.Send(i, clients[i]);
+                        Try(host, isThrowing && random.Next(4) == 0, () => host.Send(i, clients[i]));
                     }
                 }
             }
@@ -47,6 +50,27 @@ namespace Artmann.Net.Replication.Tests
             host.replicator.Scan();
             Assert.That(host.replicator.Write(0), Is.Null);
             Assert.That(host.replicator.PendingRemovals, Is.Zero);
+        }
+
+        // Fails only when a row with the part is written.
+        private static void Try(SmallGame host, bool isFailing, Action action)
+        {
+            if (!isFailing)
+            {
+                action();
+                return;
+            }
+
+            host.things.failing.Add("part1");
+            try
+            {
+                action();
+            }
+            catch (InvalidOperationException)
+            {
+            }
+
+            host.things.failing.Clear();
         }
 
         // Few ids and values, so rows often come back and go back to what they were.
@@ -520,6 +544,95 @@ namespace Artmann.Net.Replication.Tests
             host.Join(1);
 
             Assert.That(Replicator.PartsOf(host.Write(0)).Select(part => part.Name), Is.EqualTo(new[] { "hashed", "signaled" }));
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void Value_That_Threw_In_A_Scan_Is_Looked_At_Again(bool onSignal)
+        {
+            var text = "a";
+            var isFailing = false;
+            var host = new Replicator();
+            var value = host.AddValue("text", into =>
+            {
+                if (isFailing)
+                {
+                    throw new InvalidOperationException("Failing value.");
+                }
+
+                Codec.Write(text, into);
+            }, null, hash: onSignal ? null : () => text[0], onSignal: onSignal);
+            host.Join(0);
+            text = "b";
+            if (onSignal)
+            {
+                value.Signal();
+            }
+
+            isFailing = true;
+            Assert.Throws<InvalidOperationException>(() => host.Scan());
+            isFailing = false;
+
+            host.Scan();
+
+            Assert.That(host.Write(0), Is.Not.Null);
+            host.Scan();
+            Assert.That(host.Write(0), Is.Null);
+        }
+
+        // The items and two rows of the same table were written before the row that throws.
+        [Test]
+        public void Update_That_Threw_Is_In_The_Next_One()
+        {
+            var host = new SmallGame();
+            var client = new SmallGame();
+            host.items[1] = "a";
+            host.things.Set(1, "a", "0");
+            host.Join(0, client);
+            host.items.Remove(1);
+            host.items[2] = "b";
+            host.things.rows.Remove(1);
+            host.things.Set(2, "a", "0");
+            host.things.Set(3, "bad", "0");
+            host.replicator.Scan();
+            host.things.failing.Add("bad");
+            Assert.Throws<InvalidOperationException>(() => host.replicator.Write(0));
+            host.things.failing.Clear();
+
+            host.Round(client);
+
+            Assert.That(client.calls, Is.EqualTo(new[] { "removed 1 a", "added 2 b", "applied" }));
+            Assert.That(client.things.calls, Is.EqualTo(new[] { "removed 1", "added 2 a", "added 3 bad" }));
+        }
+
+        [Test]
+        public void Waiting_Rows_Of_An_Update_That_Threw_Wait_On()
+        {
+            var host = new SmallGame(unitsPerUpdate: 1, thingsPerUpdate: 1);
+            var client = new SmallGame();
+            for (var id = 1UL; id <= 3; id++)
+            {
+                host.units.Set(id, "old");
+                host.things.Set(id, "a", "old");
+            }
+
+            host.Join(0, client);
+            for (var id = 1UL; id <= 3; id++)
+            {
+                host.units.Set(id, "new");
+                host.things.Set(id, "a", "new");
+            }
+
+            host.Round(client);
+            host.replicator.Scan();
+            host.things.failing.Add("a");
+            Assert.Throws<InvalidOperationException>(() => host.replicator.Write(0));
+            host.things.failing.Clear();
+
+            host.Round(client);
+            host.Round(client);
+
+            Assert.That(client.Dump(), Is.EqualTo(host.Dump()));
         }
 
         [Test]

@@ -15,11 +15,12 @@ namespace Artmann.Net
         // the player's own updates start with the next round.
         byte[] WriteSnapshot(int playerId);
 
-        // What changed since this player's last update. Null for nothing.
+        // What changed since this player's last update. Null for nothing. A throw closes this player's link.
         byte[]? WriteUpdate(int playerId);
 
         // A player wants something. Answer with HostSession.Reply and the same request number, also when the
-        // command can't be read. The player id is the connection's, never the client's word.
+        // command can't be read. The player id is the connection's, never the client's word. Only from players
+        // the world went to, and so is OnMessage.
         void OnCommand(int playerId, uint request, byte[] command);
 
         // Anything else a player's game sent (ClientSession.SendMessage).

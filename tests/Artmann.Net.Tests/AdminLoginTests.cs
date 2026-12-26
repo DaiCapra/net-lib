@@ -2,11 +2,14 @@ namespace Artmann.Net.Tests
 {
     // A client asks for a challenge, then answers it with a typed password or a key it kept. The latest
     // login asked for is the one that is answered.
-    public class AdminLoginTests : SessionTestBase
+    public class AdminLoginTests : SessionTestBase, ILogger
     {
         private static readonly byte[] KnownKey = { 1, 2, 3, 4 };
         private static readonly byte[] UnknownKey = { 9, 9, 9, 9 };
 
+        private readonly List<string> _lines = new();
+
+        protected override ILogger Logger => this;
         protected override string AdminPassword => "boss";
         protected override INetAdmin Admin => new KeyAdmin();
 
@@ -133,6 +136,82 @@ namespace Artmann.Net.Tests
             Frames(5);
 
             Assert.That(answers, Is.EqualTo(new[] { first, "password True" }));
+        }
+
+        [Test]
+        public void Key_Of_An_Admin_Is_The_One_They_Logged_In_With()
+        {
+            var client = Join();
+            var playerId = client.session.PlayerId;
+            Assert.That(host.AdminKeyOf(playerId), Is.Null);
+
+            client.session.LoginAdminKey(UnknownKey);
+            Frames(5);
+            Assert.That(host.AdminKeyOf(playerId), Is.Null);
+
+            client.session.LoginAdminKey(KnownKey);
+            Frames(5);
+            Assert.That(host.AdminKeyOf(playerId), Is.EqualTo(KnownKey));
+
+            client.session.Disconnect();
+            Frames(2);
+            Assert.That(host.AdminKeyOf(playerId), Is.Null);
+        }
+
+        [Test]
+        public void Key_Of_An_Admin_Is_The_One_They_Were_Given_Until_Revoked()
+        {
+            var playerId = Join().session.PlayerId;
+
+            host.GrantAdmin(playerId, KnownKey);
+            Assert.That(host.AdminKeyOf(playerId), Is.EqualTo(KnownKey));
+
+            host.RevokeAdmin(playerId);
+            Assert.That(host.AdminKeyOf(playerId), Is.Null);
+        }
+
+        [Test]
+        public void Admin_By_The_Password_Has_No_Key()
+        {
+            var client = Join();
+
+            client.session.LoginAdmin(AdminPassword);
+            Frames(5);
+
+            Assert.That(client.session.IsAdmin, Is.True);
+            Assert.That(host.AdminKeyOf(client.session.PlayerId), Is.Null);
+        }
+
+        // The host has no join password, so no one from that address can get it wrong.
+        [Test]
+        public void Wrong_Admin_Password_Keeps_Nobody_From_Joining()
+        {
+            var client = Join();
+            client.session.LoginAdmin("nope");
+            Frames(5);
+
+            Join();
+
+            Assert.That(host.Players.Count, Is.EqualTo(3));
+        }
+
+        [Test]
+        public void Admin_Command_Is_Logged_On_One_Line_And_Cut()
+        {
+            var client = Join();
+            host.GrantAdmin(client.session.PlayerId, KnownKey);
+            _lines.Clear();
+
+            client.session.SendAdminCommand("say", "a\nb" + new string('c', 1000));
+            Frame();
+
+            Assert.That(_lines.Single(), Does.StartWith("Admin Client: say abc"));
+            Assert.That(_lines.Single().Length, Is.LessThan(300));
+        }
+
+        public void Log(LogLevel level, string message)
+        {
+            _lines.Add(message);
         }
 
         // Else every guess at the password could be called a key, and never wait.

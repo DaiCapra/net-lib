@@ -23,10 +23,12 @@ namespace Artmann.Net
             _bytes = limits.burstBytes;
         }
 
+        // Only what was left over is held to the burst: after a long frame of the host's, all that a client
+        // sent meanwhile is read at once.
         public void Refill(float seconds)
         {
-            _frames = Math.Min(_limits.burstFrames, _frames + seconds * _limits.framesPerSecond);
-            _bytes = Math.Min(_limits.burstBytes, _bytes + seconds * _limits.bytesPerSecond);
+            _frames = Math.Min(_limits.burstFrames, _frames) + seconds * _limits.framesPerSecond;
+            _bytes = Math.Min(_limits.burstBytes, _bytes) + seconds * _limits.bytesPerSecond;
         }
 
         // False when the frame is over budget.

@@ -96,5 +96,25 @@ namespace Artmann.Net.Server.Tests
             server.Console.Execute("nonsense");
             Assert.That(_lines, Is.EqualTo(new[] { "> nonsense", "Unknown command: nonsense" }));
         }
+
+        [Test]
+        public void Upper_And_Lower_Case_Are_The_Same()
+        {
+            server.Console.Execute("MODE Up");
+            Assert.That(_lines, Is.EqualTo(new[] { "> MODE Up", "Did mode." }));
+
+            server.Console.Execute("HELP");
+            Assert.That(_lines, Does.Contain("Commands:"));
+        }
+
+        [Test]
+        public void Console_That_Cannot_Be_Written_To_Does_Not_Stop_The_Server()
+        {
+            server.Console.Print = _ => throw new IOException("disk full");
+
+            Assert.That(() => server.Console.Execute("mode Up"), Throws.Nothing);
+            Assert.That(() => server.Console.Execute("nonsense"), Throws.Nothing);
+            Assert.That(game.log, Does.Contain("mode Up"));
+        }
     }
 }

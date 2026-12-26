@@ -1,3 +1,6 @@
+using System.Globalization;
+using System.Text;
+
 namespace Artmann.Net
 {
     public class NetHostSettings
@@ -34,6 +37,9 @@ namespace Artmann.Net
         public const float SendIntervalSeconds = 0.05f;
         public const int SendsPerSecond = 20;
 
+        // Longer text from a client is cut in the log.
+        private const int MaxLoggedLength = 200;
+
         private static readonly byte[] SnapshotQueuedFrame = { (byte)NetMessageKind.SnapshotQueued };
         private static readonly byte[] IdleFrame = { (byte)NetMessageKind.Idle };
 
@@ -55,6 +61,9 @@ namespace Artmann.Net
         // Goes up when a session stops. The game can stop it, or start another, from inside anything the session
         // calls: whoever called compares this, and leaves the rest of its work when the session is another.
         private int _session;
+
+        // Why the session is stopping, while it is.
+        private NetDisconnectReason? _stopReason;
         private float _sendTimer;
         private bool _received;
         private bool _needsFlush;
@@ -125,6 +134,13 @@ namespace Artmann.Net
         public void Listen(INetListener listener, NetHostSettings settings)
         {
             Stop();
+
+            // The game listened from inside PlayerLeft: this call replaces that session too.
+            while (_listener != null)
+            {
+                Stop();
+            }
+
             _listener = listener;
             _settings = settings;
             _limits = settings.limits;
@@ -138,7 +154,9 @@ namespace Artmann.Net
         // The joined players are told why (reason); by default, that the lobby or the game closed.
         public void Stop(NetDisconnectReason? why = null)
         {
-            var reason = why ?? (IsInLobby ? NetDisconnectReason.LobbyClosed : NetDisconnectReason.HostClosed);
+            // A stop from inside PlayerLeft goes on with the first one's reason.
+            var reason = _stopReason ?? why ?? (IsInLobby ? NetDisconnectReason.LobbyClosed : NetDisconnectReason.HostClosed);
+            _stopReason = reason;
             var session = _session;
 
             // Each is taken out before the game hears of it, so a stop from inside PlayerLeft goes on with the others.
@@ -158,6 +176,7 @@ namespace Artmann.Net
             }
 
             _session++;
+            _stopReason = null;
             _received = false;
             _playersChanged = false;
             _listener?.Stop();
@@ -170,10 +189,14 @@ namespace Artmann.Net
 
         // The answer to a player's command. It goes out after this frame's update, and makes that
         // update go to the player now instead of at its interval. Called from inside ReplySent, it waits for the
-        // next frame's update.
+        // next frame's update. Dropped for a player without the world: they can't have sent a command.
         public void Reply(int playerId, uint request, byte[] reply)
         {
-            FindPeer(playerId)?.replies.Add(new ReplyMessage { request = request, bytes = reply });
+            var peer = FindPeer(playerId);
+            if (peer != null && peer.hasWorld)
+            {
+                peer.replies.Add(new ReplyMessage { request = request, bytes = reply });
+            }
         }
 
         // The game's own message to one joined player.
@@ -246,7 +269,7 @@ namespace Artmann.Net
         }
 
         // Reads the network and hands the game what players sent. Once per frame: it also refills each
-        // peer's budget.
+        // peer's budget, so the seconds are real ones, also after a long frame.
         public void Receive(float deltaSeconds)
         {
             if (_listener == null)
@@ -357,6 +380,13 @@ namespace Artmann.Net
             SetAdmin(FindPeer(playerId), false, null);
         }
 
+        // The key this player logged in with, or was given by GrantAdmin. Null when they are no admin, are one
+        // by the password alone, or aren't here.
+        public byte[]? AdminKeyOf(int playerId)
+        {
+            return FindPeer(playerId)?.adminKey;
+        }
+
         private void AddPeer(ITransport link)
         {
             var pending = _peers.Count(peer => peer.player == null);
@@ -372,6 +402,7 @@ namespace Artmann.Net
             SendChallenge(added, NetMessageKind.Challenge);
         }
 
+        // Stops at a closed link: what a player sent just before they left is dropped.
         private void ReceiveFrom(HostPeer peer)
         {
             while (peer.link.IsConnected && peer.link.TryReceive(out var frame))
@@ -433,7 +464,11 @@ namespace Artmann.Net
                     HandleCommand(peer, frame);
                     break;
                 case NetMessageKind.Message:
-                    _game.OnMessage(peer.player.id, _frames.BodyOf(frame));
+                    if (peer.hasWorld)
+                    {
+                        _game.OnMessage(peer.player.id, _frames.BodyOf(frame));
+                    }
+
                     break;
                 case NetMessageKind.AdminChallengeRequest:
                     SendChallenge(peer, NetMessageKind.AdminChallenge);
@@ -455,6 +490,11 @@ namespace Artmann.Net
             }
 
             peer.player.isAdmin = isAdmin;
+            if (!isLoginAnswer)
+            {
+                peer.adminKey = key;
+            }
+
             _playersChanged = true;
             Send(peer, _frames.Encode(NetMessageKind.AdminState, new AdminStateMessage { isAdmin = isAdmin, key = key, isLoginAnswer = isLoginAnswer }));
         }
@@ -465,7 +505,7 @@ namespace Artmann.Net
             Send(peer, _frames.Encode(kind, new ChallengeMessage { nonce = peer.nonce, salt = _passwords.Salt }));
         }
 
-        // A wrong password starts the same cooldown as a wrong join password, so guessing is just as slow.
+        // A wrong password starts a cooldown as long as a wrong join password's, so guessing is just as slow.
         private void HandleAdminLogin(HostPeer peer, byte[] frame)
         {
             var login = _frames.DecodePlain<AdminLoginMessage>(frame);
@@ -478,14 +518,16 @@ namespace Artmann.Net
             if (canCheck && login.isKey)
             {
                 // A key can't be guessed, so a wrong one (the server no longer takes it) costs nothing.
-                isRight = _passwords.IsAdminKey(login.proof, nonce);
+                var key = _passwords.FindAdminKey(login.proof, nonce);
+                isRight = key != null;
+                peer.adminKey = key ?? peer.adminKey;
             }
-            else if (canCheck && !_passwords.IsCoolingDown(address))
+            else if (canCheck && !_passwords.IsCoolingDown(address, isAdmin: true))
             {
                 isRight = _passwords.IsAdminPassword(login.proof, nonce);
                 if (!isRight)
                 {
-                    _passwords.StartCooldown(address);
+                    _passwords.StartCooldown(address, isAdmin: true);
                     Log(LogLevel.Warn, $"Wrong admin password from {address}");
                 }
             }
@@ -513,7 +555,7 @@ namespace Artmann.Net
             }
             else
             {
-                Log(LogLevel.Info, $"Admin {peer.player.name}: {message.command} {message.argument}");
+                Log(LogLevel.Info, $"Admin {peer.player.name}: {CleanForLog(message.command)} {CleanForLog(message.argument)}");
                 reply = _settings.admin.Run(peer.player.id, message.command, message.argument);
             }
 
@@ -527,9 +569,15 @@ namespace Artmann.Net
             _needsFlush = true;
         }
 
-        // A command without bytes still reaches the game, so the player gets an answer.
+        // A command without bytes still reaches the game, so the player gets an answer. A client sends none, and no
+        // messages, before it has the world: in a lobby there may be none for the game to change.
         private void HandleCommand(HostPeer peer, byte[] frame)
         {
+            if (!peer.hasWorld)
+            {
+                return;
+            }
+
             var message = _frames.DecodePlain<CommandMessage>(frame);
             if (message != null)
             {
@@ -556,12 +604,13 @@ namespace Artmann.Net
             {
                 if (refusal == NetRefusal.WrongPassword)
                 {
-                    _passwords.StartCooldown(peer.link.Address);
+                    _passwords.StartCooldown(peer.link.Address, isAdmin: false);
                 }
 
                 Send(peer, _frames.Encode(NetMessageKind.Refused, new RefusedMessage { reason = (int)refusal, version = _game.Version }));
                 peer.isRefused = true;
                 peer.closeIn = _limits.refusedGraceSeconds;
+                peer.isCloseInNew = true;
                 return;
             }
 
@@ -642,7 +691,7 @@ namespace Artmann.Net
             }
         }
 
-        // The uploads still going on. One that stopped moving is closed.
+        // The uploads still going on. One that stopped moving, or is far too slow, is closed.
         private int CountUploads(float deltaSeconds)
         {
             var active = 0;
@@ -653,8 +702,11 @@ namespace Artmann.Net
                     continue;
                 }
 
-                peer.snapshotIdleSeconds += deltaSeconds;
-                if (peer.snapshotIdleSeconds >= _limits.snapshotIdleTimeoutSeconds)
+                // Progress read in this frame ends the silence, however long the frame was.
+                peer.snapshotIdleSeconds = peer.hasNewProgress ? 0f : peer.snapshotIdleSeconds + deltaSeconds;
+                peer.hasNewProgress = false;
+                peer.snapshotSeconds += deltaSeconds;
+                if (peer.snapshotIdleSeconds >= _limits.snapshotIdleTimeoutSeconds || IsTooSlow(peer))
                 {
                     peer.link.Close();
                     continue;
@@ -664,6 +716,12 @@ namespace Artmann.Net
             }
 
             return active;
+        }
+
+        private bool IsTooSlow(HostPeer peer)
+        {
+            var secondsBehind = peer.snapshotSeconds - (float)peer.snapshotReceived / _limits.minSnapshotBytesPerSecond;
+            return _limits.minSnapshotBytesPerSecond > 0 && secondsBehind >= _limits.snapshotIdleTimeoutSeconds;
         }
 
         private void TellQueued(HostPeer peer, float deltaSeconds)
@@ -687,7 +745,7 @@ namespace Artmann.Net
             if (received > peer.snapshotReceived && received <= peer.snapshotBytes)
             {
                 peer.snapshotReceived = received;
-                peer.snapshotIdleSeconds = 0f;
+                peer.hasNewProgress = true;
             }
         }
 
@@ -730,7 +788,7 @@ namespace Artmann.Net
             }
 
             // Cooling down: refused without reading the password.
-            if (_passwords.IsCoolingDown(address))
+            if (_passwords.IsCoolingDown(address, isAdmin: false))
             {
                 return NetRefusal.WrongPassword;
             }
@@ -767,10 +825,34 @@ namespace Artmann.Net
                 return "";
             }
 
-            var cleaned = name.Replace("<", "").Replace(">", "").Trim();
+            var cleaned = WithoutControls(name).Replace("<", "").Replace(">", "").Trim();
 
             // Trimmed again: the cut can fall right after a space.
             return cleaned.Length > _limits.maxNameLength ? cleaned.Substring(0, _limits.maxNameLength).TrimEnd() : cleaned;
+        }
+
+        // A line break or an escape code in a client's text could forge a log line or steer the server's console,
+        // and a format character could turn the text around it.
+        private static string WithoutControls(string text)
+        {
+            var kept = new StringBuilder(text.Length);
+            foreach (var rune in text.EnumerateRunes())
+            {
+                var isDropped = Rune.GetUnicodeCategory(rune) is UnicodeCategory.Control or UnicodeCategory.Format
+                    or UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator;
+                if (!isDropped)
+                {
+                    kept.Append(rune.ToString());
+                }
+            }
+
+            return kept.ToString();
+        }
+
+        // Cut first: the text can be as long as a frame.
+        private static string CleanForLog(string text)
+        {
+            return text == null ? "" : WithoutControls(text.Length > MaxLoggedLength ? text.Substring(0, MaxLoggedLength) : text);
         }
 
         // '#' then 6 or 8 hex digits, or none.
@@ -806,12 +888,26 @@ namespace Artmann.Net
                 var ready = peer.hasWorld && peer.link.IsConnected;
                 if (ready && (round || peer.replies.Count > 0))
                 {
-                    SendUpdate(peer);
+                    TrySendUpdate(peer);
                     if (_session != session)
                     {
                         return;
                     }
                 }
+            }
+        }
+
+        // A game that fails on one player's update costs that player, not the others theirs.
+        private void TrySendUpdate(HostPeer peer)
+        {
+            try
+            {
+                SendUpdate(peer);
+            }
+            catch (Exception e)
+            {
+                Log(LogLevel.Error, $"Could not send an update: {e}");
+                peer.link.Close();
             }
         }
 
@@ -854,7 +950,13 @@ namespace Artmann.Net
                     continue;
                 }
 
-                peer.closeIn -= deltaSeconds;
+                // The frame that took or refused the peer can be a long one, all of it from before.
+                if (!peer.isCloseInNew)
+                {
+                    peer.closeIn -= deltaSeconds;
+                }
+
+                peer.isCloseInNew = false;
                 if (peer.closeIn <= 0f)
                 {
                     peer.link.Close();
@@ -866,39 +968,45 @@ namespace Artmann.Net
         {
             var session = _session;
             var joinedPeerLeft = false;
-            for (var i = _peers.Count - 1; i >= 0; i--)
+            try
             {
-                var peer = _peers[i];
-                if (peer.link.IsConnected)
+                for (var i = _peers.Count - 1; i >= 0; i--)
                 {
-                    continue;
-                }
-
-                peer.link.Close();
-                _peers.RemoveAt(i);
-                if (peer.player != null)
-                {
-                    joinedPeerLeft = true;
-
-                    // Only a reason the player gave: none comes with an ordinary leave, or when the host closed the link.
-                    var reason = peer.link.RemoteCloseReason;
-                    if (reason != NetDisconnectReason.Unknown)
+                    var peer = _peers[i];
+                    if (peer.link.IsConnected)
                     {
-                        Log(LogLevel.Info, $"{peer.player.name} left: {reason}");
+                        continue;
                     }
 
-                    PlayerLeft?.Invoke(peer.player.id, ConnectedPlayerCount);
-                    if (_session != session)
+                    peer.link.Close();
+                    _peers.RemoveAt(i);
+                    if (peer.player != null)
                     {
-                        return;
+                        joinedPeerLeft = true;
+
+                        // Only a reason the player gave: none comes with an ordinary leave, or when the host closed the link.
+                        var reason = peer.link.RemoteCloseReason;
+                        if (reason != NetDisconnectReason.Unknown)
+                        {
+                            Log(LogLevel.Info, $"{peer.player.name} left: {reason}");
+                        }
+
+                        PlayerLeft?.Invoke(peer.player.id, ConnectedPlayerCount);
+                        if (_session != session)
+                        {
+                            return;
+                        }
                     }
                 }
             }
-
-            if (joinedPeerLeft)
+            finally
             {
-                _playersChanged = true;
-                RebuildPlayers();
+                // Also when PlayerLeft throws: the player is gone all the same.
+                if (joinedPeerLeft && _session == session)
+                {
+                    _playersChanged = true;
+                    RebuildPlayers();
+                }
             }
         }
 
@@ -909,8 +1017,20 @@ namespace Artmann.Net
 
         private byte[] EncodeLobby()
         {
-            _lobbyState ??= _writeLobby?.Invoke() ?? Array.Empty<byte>();
-            return _frames.Encode(NetMessageKind.Lobby, new LobbyMessage { state = _lobbyState });
+            var state = _lobbyState;
+            if (state == null)
+            {
+                var session = _session;
+                state = _writeLobby?.Invoke() ?? Array.Empty<byte>();
+
+                // Not kept when the game stopped the session while writing: the next one has a lobby of its own.
+                if (_session == session)
+                {
+                    _lobbyState = state;
+                }
+            }
+
+            return _frames.Encode(NetMessageKind.Lobby, new LobbyMessage { state = state });
         }
 
         // Encodes only when someone has joined: a host alone sends nothing, and the first encode of a kind is slow.

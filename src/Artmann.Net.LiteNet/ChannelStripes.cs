@@ -19,21 +19,29 @@ namespace Artmann.Net.LiteNet
         // Small enough that a large message covers every channel.
         public const int FrameBytes = 64 * 1024;
 
+        // Frames ahead of the channel being read may always take this much: they can belong to many small messages,
+        // and one lost packet holds them all up.
+        public const int MinEarlyBytes = 4 * Channels * FrameBytes;
+
+        // What holding a frame costs on top of its bytes, so many tiny ones count for what they take.
+        private const int EarlyFrameCost = 64;
+
         private readonly MessageSplitter _sendSplitter;
         private readonly MessageSplitter _receiveSplitter;
         private readonly byte[] _frame = new byte[FrameBytes];
         private readonly Queue<byte[]>[] _early = new Queue<byte[]>[Channels];
         private readonly Queue<byte[]> _messages = new();
         private readonly int _maxEarlyBytes;
-        private int _earlyBytes;
+        private long _earlyBytes;
         private int _sendChannel;
         private int _receiveChannel;
 
-        public ChannelStripes(int maxReceiveBytes)
+        // maxEarlyBytes: how much may arrive ahead of the channel being read. Never less than one message or MinEarlyBytes.
+        public ChannelStripes(int maxReceiveBytes, int maxEarlyBytes = MinEarlyBytes)
         {
             _sendSplitter = new MessageSplitter(FrameBytes, int.MaxValue);
             _receiveSplitter = new MessageSplitter(FrameBytes, maxReceiveBytes);
-            _maxEarlyBytes = maxReceiveBytes;
+            _maxEarlyBytes = Math.Max(maxReceiveBytes, Math.Max(maxEarlyBytes, MinEarlyBytes));
             for (var i = 0; i < Channels; i++)
             {
                 _early[i] = new Queue<byte[]>();
@@ -54,7 +62,7 @@ namespace Artmann.Net.LiteNet
         // False when the frames make no sense; close the link then.
         public bool Receive(byte channel, byte[] data, int offset, int length)
         {
-            if (channel >= Channels)
+            if (channel >= Channels || length <= 0)
             {
                 return false;
             }
@@ -62,7 +70,7 @@ namespace Artmann.Net.LiteNet
             if (channel != _receiveChannel)
             {
                 // A far end that never fills the channel being read can't make this hold everything.
-                _earlyBytes += length;
+                _earlyBytes += length + EarlyFrameCost;
                 if (_earlyBytes > _maxEarlyBytes)
                 {
                     return false;
@@ -80,7 +88,7 @@ namespace Artmann.Net.LiteNet
             // Frames that came ahead of this one.
             while (_early[_receiveChannel].TryDequeue(out var frame))
             {
-                _earlyBytes -= frame.Length;
+                _earlyBytes -= frame.Length + EarlyFrameCost;
                 if (!Join(frame, 0, frame.Length))
                 {
                     return false;

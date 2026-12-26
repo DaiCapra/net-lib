@@ -31,7 +31,8 @@ namespace Artmann.Net.Replication
         public Action<ulong, T> Added { get; set; }
 
         // Client: the old item, then the new one. An item that was removed and another added under its id
-        // is told as Removed and Added.
+        // is told as Removed and Added if a scan came between, else as Changed: the host saw only that the
+        // item is another.
         public Action<ulong, T, T> Changed { get; set; }
 
         // Client.

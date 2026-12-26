@@ -65,12 +65,12 @@ namespace Artmann.Net.Server
 
             try
             {
-                Run(line, words[0].ToLower(), words.Length > 1 ? words[1].TrimStart(' ') : null);
+                Run(line, words[0], words.Length > 1 ? words[1].TrimStart(' ') : null);
             }
             catch (Exception e)
             {
                 // From the game's own lines (RunLine): ServerAdmin answers for a command that throws.
-                Print($"Error: {e.Message}");
+                Say($"Error: {e.Message}");
             }
 
             _lists.Refresh();
@@ -79,29 +79,31 @@ namespace Artmann.Net.Server
         private void Run(string line, string name, string? argument)
         {
             var command = _admin.Commands.Find(name);
-            var isOurs = command != null || name is CommandCompleter.HelpCommand or CommandCompleter.ClearCommand;
+            var isHelp = name.Equals(CommandCompleter.HelpCommand, StringComparison.OrdinalIgnoreCase);
+            var isClear = name.Equals(CommandCompleter.ClearCommand, StringComparison.OrdinalIgnoreCase);
+            var isOurs = command != null || isHelp || isClear;
             if (!isOurs && _game.RunLine(line))
             {
                 return;
             }
 
-            Print($"> {line}");
+            Say($"> {line}");
             if (command != null)
             {
                 Run(command, argument);
             }
-            else if (name == CommandCompleter.HelpCommand)
+            else if (isHelp)
             {
                 ShowHelp();
             }
-            else if (name == CommandCompleter.ClearCommand)
+            else if (isClear)
             {
                 // Only in a window; a log file or a pipe has nothing to clear.
                 _writer?.ClearScreen();
             }
             else
             {
-                Print($"Unknown command: {name}");
+                Say($"Unknown command: {name}");
             }
         }
 
@@ -110,22 +112,36 @@ namespace Artmann.Net.Server
             var takesArgument = command.argument != null;
             if (takesArgument != (argument != null))
             {
-                Print($"Use: {Usage(command)}");
+                Say($"Use: {Usage(command)}");
                 return;
             }
 
-            Print(_admin.Execute(command.name, argument).message);
+            Say(_admin.Execute(command.name, argument).message);
         }
 
         private void ShowHelp()
         {
-            Print("Commands:");
+            Say("Commands:");
             foreach (var command in _admin.Commands.all)
             {
-                Print($"  {Usage(command),-18} {command.description}");
+                Say($"  {Usage(command),-18} {command.description}");
             }
 
-            Print($"  {CommandCompleter.ClearCommand,-18} Clears the window.");
+            Say($"  {CommandCompleter.ClearCommand,-18} Clears the window.");
+        }
+
+        // A console that can't be written to (its window is gone, or the disk its output goes to is full) must not
+        // take the server down with it.
+        private void Say(string line)
+        {
+            try
+            {
+                Print(line);
+            }
+            catch (Exception)
+            {
+                // Nobody sees the answer.
+            }
         }
 
         private static string Usage(AdminCommand command)
@@ -137,10 +153,14 @@ namespace Artmann.Net.Server
         // above the line being typed.
         private void ListenToKeys()
         {
-            var writer = new PromptWriter(Console.Out);
+            // A stream of its own, not the old Console.Out: on Linux and macOS a thread still writing through that one
+            // and the key reader could each wait for the other's lock.
+            var output = new StreamWriter(Console.OpenStandardOutput(), Console.Out.Encoding) { AutoFlush = true };
+            var writer = new PromptWriter(output);
             _writer = writer;
             var editor = new LineEditor(new CommandCompleter(_admin.Commands, _lists));
             Console.SetOut(writer);
+            writer.Lock = Console.Out;
             StartThread(() => ReadKeys(writer, editor));
         }
 
@@ -177,8 +197,10 @@ namespace Artmann.Net.Server
                     }
                 }
             }
-            catch (InvalidOperationException e)
+            catch (Exception e)
             {
+                // Out of this thread it would end the process, without a save.
+                writer.ClosePrompt();
                 _logger.Log(LogLevel.Warn, $"The console stopped reading keys: {e.Message}");
             }
         }

@@ -6,6 +6,9 @@ namespace Artmann.Net.Replication.Tests
         public readonly SortedDictionary<ulong, SortedDictionary<string, string>> rows = new();
         public readonly List<string> calls = new();
 
+        // Names of parts that throw when they are written.
+        public readonly HashSet<string> failing = new();
+
         public int Count => rows.Count;
 
         public bool Has(ulong id) => rows.ContainsKey(id);
@@ -26,6 +29,11 @@ namespace Artmann.Net.Replication.Tests
         {
             foreach (var (name, value) in rows[id])
             {
+                if (failing.Contains(name))
+                {
+                    throw new InvalidOperationException("Failing part.");
+                }
+
                 Codec.Write(value, parts.Begin(name));
             }
         }

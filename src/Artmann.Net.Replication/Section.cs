@@ -38,6 +38,11 @@ namespace Artmann.Net.Replication
         // Writes the reader's share. False when there is none.
         public abstract bool Write(Reader reader, ulong upTo, IBufferWriter<byte> into);
 
+        // The last Write, which was for this reader, won't be sent. Also after one that threw.
+        public virtual void UndoWrite(Reader reader)
+        {
+        }
+
         // Without apply, only checks that the bytes can be read. False when something was wrong.
         public abstract bool Read(ReadOnlySpan<byte> bytes, bool apply);
 

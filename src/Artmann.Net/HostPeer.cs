@@ -17,11 +17,19 @@ namespace Artmann.Net
         // Seconds until a peer that is not a player is closed.
         public float closeIn;
 
+        // Set in this frame: its seconds are from before, and don't count.
+        public bool isCloseInNew = true;
+
+        // The key that made this player admin. Null without one: not an admin, or one by the password.
+        public byte[] adminKey;
+
         // The world went to this player, or was tried: updates follow.
         public bool hasWorld;
         public int snapshotBytes;
         public int snapshotReceived;
+        public bool hasNewProgress;
         public float snapshotIdleSeconds;
+        public float snapshotSeconds;
         public float snapshotNoticeIn;
 
         public HostPeer(ITransport link, NetLimits limits)

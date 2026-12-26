@@ -88,7 +88,8 @@ namespace Artmann.Net.Server
 
             foreach (var candidate in _candidates)
             {
-                var isMatch = candidate.StartsWith(partial, StringComparison.OrdinalIgnoreCase);
+                // Null: an admin or a ban without its text, in a file edited by hand.
+                var isMatch = candidate?.StartsWith(partial, StringComparison.OrdinalIgnoreCase) == true;
                 if (isMatch && !_matches.Contains(candidate))
                 {
                     _matches.Add(candidate);

@@ -1,4 +1,5 @@
 using System.IO.Pipes;
+using System.Text;
 using System.Text.Json;
 
 namespace Artmann.Net.Server
@@ -10,6 +11,13 @@ namespace Artmann.Net.Server
     public class AdminChannel : IDisposable
     {
         private const int MaxRequestChars = 4096;
+        private const int ReadBufferChars = 1024;
+
+        // The CLI sends its request as soon as it is connected.
+        private const int RequestTimeoutMs = 10000;
+
+        // Close waits this long for the last answers to be written.
+        private const int LastAnswersMs = 1000;
 
         private readonly ServerAdmin _admin;
         private readonly MainThread _mainThread;
@@ -26,6 +34,9 @@ namespace Artmann.Net.Server
         // answers these as well.
         private readonly HashSet<TaskCompletionSource<AdminResult>> _started = new();
 
+        // Connections being served, and some that are done.
+        private readonly List<Task> _serving = new();
+
         // Set by the first Close: how the server ended, for any 'stop' that comes after.
         private AdminResult _closed;
         private CancellationTokenSource _cancel;
@@ -38,8 +49,15 @@ namespace Artmann.Net.Server
             _logger = logger;
         }
 
+        // Throws ServerConfigException when another server is open on the folder.
         public void Open(string id, string dataFolder)
         {
+            // Before the address is set: Close must not delete the other one's socket.
+            if (AdminClient.IsRunning(id, dataFolder))
+            {
+                throw new ServerConfigException($"A server already runs on {AdminAddress.FullPathOf(dataFolder)}.");
+            }
+
             _address = AdminAddress.For(id, dataFolder);
             TryDeleteStaleSocket();
             _cancel = new CancellationTokenSource();
@@ -52,6 +70,7 @@ namespace Artmann.Net.Server
         // Only the first call counts.
         public void Close(AdminResult result)
         {
+            Task[] serving;
             lock (_lock)
             {
                 if (_closed != null)
@@ -80,10 +99,14 @@ namespace Artmann.Net.Server
                 }
 
                 _started.Clear();
+                serving = _serving.ToArray();
             }
 
             _cancel?.Cancel();
             TryDeleteStaleSocket();
+
+            // The process may end right after this, and an answer not written yet with it.
+            Task.WaitAny([Task.WhenAll(serving)], LastAnswersMs);
         }
 
         public void Dispose()
@@ -104,7 +127,11 @@ namespace Artmann.Net.Server
                     await pipe.WaitForConnectionAsync(token);
                     var connection = pipe;
                     pipe = null;
-                    _ = Task.Run(() => Serve(connection), CancellationToken.None);
+                    lock (_lock)
+                    {
+                        _serving.RemoveAll(task => task.IsCompleted);
+                        _serving.Add(Task.Run(() => Serve(connection, token), CancellationToken.None));
+                    }
                 }
                 catch (OperationCanceledException)
                 {
@@ -122,21 +149,63 @@ namespace Artmann.Net.Server
             }
         }
 
-        private async Task Serve(NamedPipeServerStream pipe)
+        private async Task Serve(NamedPipeServerStream pipe, CancellationToken token)
         {
             await using (pipe)
             {
-                using var reader = new StreamReader(pipe, leaveOpen: true);
-                await using var writer = new StreamWriter(pipe, leaveOpen: true) { AutoFlush = true };
                 try
                 {
-                    var result = await Answer(await reader.ReadLineAsync());
-                    await writer.WriteLineAsync(JsonFiles.ToLine(result));
+                    using var reader = new StreamReader(pipe, leaveOpen: true);
+                    await using var writer = new StreamWriter(pipe, leaveOpen: true) { AutoFlush = true };
+                    var result = await Answer(await ReadRequest(reader, token));
+                    await writer.WriteLineAsync(LineOf(result));
                 }
                 catch (IOException)
                 {
                     // The CLI went away before the answer.
                 }
+                catch (OperationCanceledException)
+                {
+                    // No request came in time, or the server stopped first.
+                }
+            }
+        }
+
+        // Up to the line's end. Of a line that is too long only the start is kept, enough for Parse to refuse it: the
+        // rest is still read, or the CLI would wait to send it and never read the answer.
+        private static async Task<string> ReadRequest(StreamReader reader, CancellationToken token)
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+            timeout.CancelAfter(RequestTimeoutMs);
+            var line = new StringBuilder();
+            var buffer = new char[ReadBufferChars];
+            while (true)
+            {
+                var count = await reader.ReadAsync(buffer.AsMemory(), timeout.Token);
+                var end = Array.IndexOf(buffer, '\n', 0, count);
+                if (line.Length <= MaxRequestChars)
+                {
+                    line.Append(buffer, 0, end < 0 ? count : end);
+                }
+
+                if (count == 0 || end >= 0)
+                {
+                    return line.ToString();
+                }
+            }
+        }
+
+        // The data is the game's own, and may be something JSON can't hold.
+        private string LineOf(AdminResult result)
+        {
+            try
+            {
+                return JsonFiles.ToLine(result);
+            }
+            catch (Exception e)
+            {
+                _logger.Log(LogLevel.Error, $"The answer '{result.message}' could not be sent: {e}");
+                return JsonFiles.ToLine(AdminResult.Refused($"The command ran, but its answer could not be sent: {e.Message}"));
             }
         }
 
@@ -220,7 +289,7 @@ namespace Artmann.Net.Server
 
         private static AdminRequest Parse(string line)
         {
-            if (line == null || line.Length > MaxRequestChars)
+            if (line.Length > MaxRequestChars)
             {
                 return null;
             }
@@ -235,7 +304,8 @@ namespace Artmann.Net.Server
             }
         }
 
-        // A socket file left by a server that was killed would stop the next one listening.
+        // A socket file left by a server that was killed would stop the next one listening. ServerProgram holds the
+        // folder's lock by now, so it is no other server's.
         private void TryDeleteStaleSocket()
         {
             if (!OperatingSystem.IsWindows() && _address != null && File.Exists(_address))

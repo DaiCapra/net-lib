@@ -148,6 +148,75 @@ namespace Artmann.Net.Tests
             Assert.That(_calls, Is.EqualTo(new[] { nameof(host.PlayerLeft) }));
         }
 
+        // The later listener wins: the one opened inside is stopped, not lost.
+        [Test]
+        public void Listen_Inside_The_Stop_Of_A_Listen_Stops_That_Listener()
+        {
+            Join();
+            var inner = new LoopbackListener();
+            var link = inner.Connect();
+            At(nameof(host.PlayerLeft), () => host.Listen(inner, new NetHostSettings()));
+            var outer = new LoopbackListener();
+
+            host.Listen(outer, new NetHostSettings());
+            listener = outer;
+
+            Assert.That(link.IsConnected, Is.False);
+            Assert.That(Join().session.PlayerId, Is.EqualTo(1));
+        }
+
+        [Test]
+        public void Stop_While_Stopping_Keeps_The_First_Reason()
+        {
+            var reasons = new List<NetDisconnectReason>();
+            for (var i = 0; i < 2; i++)
+            {
+                Join().session.Disconnected += (_, reason, _) => reasons.Add(reason);
+            }
+
+            At(nameof(host.PlayerLeft), () => host.Stop());
+            host.Stop(NetDisconnectReason.StartFailed);
+            Frame();
+            Assert.That(reasons, Is.EqualTo(new[] { NetDisconnectReason.StartFailed, NetDisconnectReason.StartFailed }));
+
+            // The next session's stop has a reason of its own.
+            Listen(new NetLimits());
+            Join().session.Disconnected += (_, reason, _) => reasons.Add(reason);
+            host.Stop();
+            Frame();
+            Assert.That(reasons.Last(), Is.EqualTo(NetDisconnectReason.HostClosed));
+        }
+
+        [Test]
+        public void Lobby_Written_While_Stopping_Is_Not_The_Next_Sessions()
+        {
+            host.OpenLobby();
+            host.SetLobbyState(() =>
+            {
+                host.Stop();
+                return new byte[] { 1 };
+            });
+            Connect();
+            Frames(3);
+
+            Listen(new NetLimits());
+            host.OpenLobby();
+            var client = Connect();
+            FramesUntil(() => client.session.State == NetClientState.Lobby, 5);
+
+            Assert.That(client.session.Lobby, Is.Empty);
+        }
+
+        [Test]
+        public void Stop_Closes_A_Link_Not_Accepted_Yet()
+        {
+            var link = OpenLink();
+
+            host.Stop();
+
+            Assert.That(link.IsConnected, Is.False);
+        }
+
         public NetAdminReply Run(int playerId, string command, string argument)
         {
             Called(nameof(Run));

@@ -131,11 +131,13 @@ namespace Artmann.Net.Replication
 
             _ids.Clear();
             _ids.AddRange(_slices[_slice]);
-            _slice = (_slice + 1) % _slices.Length;
             foreach (var id in _ids)
             {
                 CompareOrRemove(id, version, removed);
             }
+
+            // Last: a scan that threw does the slice over.
+            _slice = (_slice + 1) % _slices.Length;
         }
 
         // Rows that came or went without a touch. One of each at once is left to the sweep.
@@ -211,15 +213,16 @@ namespace Artmann.Net.Replication
 
         private void AddStamp(ulong id, RowStamp row)
         {
+            // First: when it throws, the row is still new to the next scan.
+            if (!_isScanOfAll)
+            {
+                _rows.Found(id);
+            }
+
             _stamps[id] = row;
             if (_slices.Length > 0)
             {
                 _slices[id % (ulong)_slices.Length].Add(id);
-            }
-
-            if (!_isScanOfAll)
-            {
-                _rows.Found(id);
             }
         }
 
@@ -294,6 +297,7 @@ namespace Artmann.Net.Replication
             _changes.Prune(oldest);
             if (oldest != ulong.MaxValue)
             {
+                _writer.Oldest = oldest;
                 return;
             }
 

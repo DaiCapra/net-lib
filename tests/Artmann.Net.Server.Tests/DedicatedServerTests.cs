@@ -35,15 +35,10 @@ namespace Artmann.Net.Server.Tests
             using var own = new DedicatedServer(game, setup, logger);
             game.onFrame = own.Stop;
             var before = SynchronizationContext.Current;
-            try
-            {
-                Assert.That(own.Run(), Is.True);
-            }
-            finally
-            {
-                SynchronizationContext.SetSynchronizationContext(before);
-            }
 
+            Assert.That(own.Run(), Is.True);
+
+            Assert.That(SynchronizationContext.Current, Is.SameAs(before));
             Assert.That(game.FrameCount, Is.EqualTo(1));
         }
 
@@ -161,6 +156,55 @@ namespace Artmann.Net.Server.Tests
             loop.Frame();
 
             Assert.That(ran, Is.True);
+        }
+
+        // The save is done: what fails after it is logged, and doesn't make the run a failed one.
+        [Test]
+        public void Work_That_Fails_After_The_Save_Is_Only_Logged()
+        {
+            var ran = false;
+            game.onFrame = loop.Stop;
+            game.onSave = () =>
+            {
+                loop.MainThread.Post(_ => throw new InvalidOperationException("boom"), null);
+                loop.MainThread.Post(_ => ran = true, null);
+            };
+
+            Assert.That(server.Run(), Is.True);
+
+            Assert.That(ran, Is.True);
+            Assert.That(logger.lines, Has.Some.StartsWith("Error").And.Some.Contains("boom"));
+        }
+
+        // A script that restarts the server waits for the answer to 'stop'.
+        [Test]
+        public void Port_Is_Free_When_Stop_Is_Answered()
+        {
+            Task cli = null;
+            game.onFrame = () =>
+            {
+                var port = server.Port;
+                cli ??= Task.Run(() =>
+                {
+                    AdminClient.Send(Id, folder, new AdminRequest { command = "stop" }, out _);
+                    using var next = new UdpClient(new IPEndPoint(IPAddress.Loopback, port));
+                });
+            };
+
+            Assert.That(server.Run(), Is.True);
+
+            Assert.That(() => cli.Wait(10000), Is.True);
+        }
+
+        [Test]
+        public void Context_The_Game_Installed_Stays()
+        {
+            loop.MainThread.Install();
+            game.onFrame = loop.Stop;
+
+            server.Run();
+
+            Assert.That(SynchronizationContext.Current, Is.SameAs(loop.MainThread));
         }
     }
 }

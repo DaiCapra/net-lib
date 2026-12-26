@@ -16,6 +16,9 @@ namespace Artmann.Net.Replication
         private ArrayBufferWriter<byte> _next = new();
         private ulong _lastHash;
 
+        // Signaled, or a reader joins. Still set after a scan that threw, so the next does it over.
+        private bool _isForced;
+
         private ulong _version;
 
         public ValueSection(string name, Action<IBufferWriter<byte>> write, Action<ReadOnlySpan<byte>> read, bool always, Func<ulong> hash,
@@ -33,22 +36,23 @@ namespace Artmann.Net.Replication
 
         public override void Scan(ulong version, bool all)
         {
-            var isForced = Value.TakeSignal() || all;
-            if (_onSignal && !isForced)
+            _isForced |= Value.TakeSignal() || all;
+            if (_onSignal && !_isForced)
             {
                 return;
             }
 
             Checks++;
             var hash = _hash?.Invoke() ?? 0;
-            if (_hash != null && !isForced && hash == _lastHash)
+            if (_hash != null && !_isForced && hash == _lastHash)
             {
                 return;
             }
 
-            _lastHash = hash;
             _next.ResetWrittenCount();
             _write(_next);
+            _lastHash = hash;
+            _isForced = false;
             if (!_next.WrittenSpan.SequenceEqual(_bytes.WrittenSpan))
             {
                 (_bytes, _next) = (_next, _bytes);

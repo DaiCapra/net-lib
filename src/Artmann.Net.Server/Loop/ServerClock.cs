@@ -7,11 +7,13 @@ namespace Artmann.Net.Server
     {
         private readonly Stopwatch _watch = Stopwatch.StartNew();
 
-        // Double: a float of seconds loses frame precision after a few days of uptime.
         private double _now;
 
         public int FrameCount { get; private set; }
+
+        // A float of seconds loses frame precision after a few days of uptime. PreciseTime doesn't.
         public float Time => (float)_now;
+        public double PreciseTime => _now;
         public float UnscaledDeltaTime { get; private set; }
 
         public void NextFrame()

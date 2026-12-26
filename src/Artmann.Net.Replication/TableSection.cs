@@ -17,6 +17,9 @@ namespace Artmann.Net.Replication
         private readonly List<ulong> _removed = new();
         private readonly List<(ulong id, ulong since)> _due = new();
 
+        // Ids the last Write added to the reader's known rows or took out, in there twice after both.
+        private readonly List<ulong> _flipped = new();
+
         public TableSection(ITable table, int rowsPerUpdate, ILogger logger)
             : base(table.Name, logger)
         {
@@ -29,16 +32,23 @@ namespace Artmann.Net.Replication
         public override void Scan(ulong version, bool all)
         {
             _ids.Clear();
-            _table.Scan(version, all, _ids);
+            try
+            {
+                _table.Scan(version, all, _ids);
+            }
+            finally
+            {
+                // Also when it threw: the table tells of a removed row only once.
+                foreach (var id in _ids)
+                {
+                    _removals.Add(id, version);
+                }
+            }
+
             if (_table is ComparedTable compared)
             {
                 LastScanRows = compared.LastScanRows;
                 Checks += LastScanRows;
-            }
-
-            foreach (var id in _ids)
-            {
-                _removals.Add(id, version);
             }
         }
 
@@ -78,6 +88,8 @@ namespace Artmann.Net.Replication
         public override bool Write(Reader reader, ulong upTo, IBufferWriter<byte> into)
         {
             var rows = _readers[reader];
+            _flipped.Clear();
+            _due.Clear();
             TakeRemovals(rows, reader.since);
             TakeDueRows(rows, reader.since, upTo);
             var count = WriteRows(rows);
@@ -112,6 +124,41 @@ namespace Artmann.Net.Replication
             return true;
         }
 
+        // The removals and changes since the reader's place are found again, but not the rows that waited:
+        // they go back to the front.
+        public override void UndoWrite(Reader reader)
+        {
+            var rows = _readers[reader];
+            foreach (var id in _flipped)
+            {
+                if (!rows.known.Remove(id))
+                {
+                    rows.known.Add(id);
+                }
+            }
+
+            if (_rowsPerUpdate == 0 || _due.Count == 0)
+            {
+                return;
+            }
+
+            var later = rows.waiting.ToArray();
+            rows.waiting.Clear();
+
+            // The oldest first, which Prune goes by.
+            _due.Sort(static (a, b) => a.since.CompareTo(b.since));
+            foreach (var row in _due)
+            {
+                rows.waitingIds.Add(row.id);
+                rows.waiting.Enqueue(row);
+            }
+
+            foreach (var row in later)
+            {
+                rows.waiting.Enqueue(row);
+            }
+        }
+
         private void TakeRemovals(ReaderRows rows, ulong since)
         {
             _removed.Clear();
@@ -122,6 +169,7 @@ namespace Artmann.Net.Replication
                 if (rows.known.Remove(id))
                 {
                     _removed.Add(id);
+                    _flipped.Add(id);
                 }
             }
         }
@@ -129,7 +177,6 @@ namespace Artmann.Net.Replication
         private void TakeDueRows(ReaderRows rows, ulong since, ulong upTo)
         {
             _ids.Clear();
-            _due.Clear();
             _table.Changed(since, upTo, _ids);
             foreach (var id in _ids)
             {
@@ -175,7 +222,11 @@ namespace Artmann.Net.Replication
                     continue;
                 }
 
-                rows.known.Add(id);
+                if (rows.known.Add(id))
+                {
+                    _flipped.Add(id);
+                }
+
                 Wire.WriteVarint(_rows, id - previous);
                 Wire.WriteVarint(_rows, ((ulong)_row.WrittenCount << 1) | (whole ? 1UL : 0UL));
                 _rows.Write(_row.WrittenSpan);

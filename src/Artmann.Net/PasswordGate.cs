@@ -10,8 +10,8 @@ namespace Artmann.Net
         private readonly byte[] _joinKey;
         private readonly byte[] _adminKey;
 
-        // When each address may try again, on _clock.
-        private readonly Dictionary<string, double> _cooldowns = new();
+        // When each address may try again, on _clock. A wrong admin password keeps nobody from joining.
+        private readonly Dictionary<(string address, bool isAdmin), double> _cooldowns = new();
         private double _clock;
 
         public PasswordGate(NetHostSettings settings)
@@ -42,32 +42,32 @@ namespace Artmann.Net
             return _adminKey != null && Proves(proof, _adminKey, nonce);
         }
 
-        // A key a promoted player kept.
-        public bool IsAdminKey(byte[] proof, byte[] nonce)
+        // The key a promoted player kept and proves here, or null.
+        public byte[] FindAdminKey(byte[] proof, byte[] nonce)
         {
-            return _settings.admin.Keys.Any(key => Proves(proof, key, nonce));
+            return _settings.admin.Keys.FirstOrDefault(key => Proves(proof, key, nonce));
         }
 
-        public bool IsCoolingDown(string address)
+        public bool IsCoolingDown(string address, bool isAdmin)
         {
-            return _cooldowns.ContainsKey(address);
+            return _cooldowns.ContainsKey((address, isAdmin));
         }
 
         // Not restarted by a refusal during the cooldown, so retrying can't lock an honest player out.
-        public void StartCooldown(string address)
+        public void StartCooldown(string address, bool isAdmin)
         {
-            _cooldowns.TryAdd(address, _clock + _settings.limits.wrongPasswordCooldownSeconds);
+            _cooldowns.TryAdd((address, isAdmin), _clock + _settings.limits.wrongPasswordCooldownSeconds);
         }
 
         public void Update(float deltaSeconds)
         {
             _clock += deltaSeconds;
-            foreach (var (address, endsAt) in _cooldowns)
+            foreach (var (key, endsAt) in _cooldowns)
             {
                 if (_clock >= endsAt)
                 {
                     // A dictionary allows this while it is read.
-                    _cooldowns.Remove(address);
+                    _cooldowns.Remove(key);
                 }
             }
         }

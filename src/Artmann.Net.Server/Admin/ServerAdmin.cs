@@ -17,8 +17,6 @@ namespace Artmann.Net.Server
         private readonly ILogger _logger;
 
         private readonly PasswordProof _passwordProof = new();
-        // The key each player on now was promoted with this run, so demote removes theirs only.
-        private readonly Dictionary<int, byte[]> _promotedKeys = new();
         private readonly Stopwatch _uptime = Stopwatch.StartNew();
 
         // The port is asked for on each 'status': the server listens later.
@@ -42,6 +40,9 @@ namespace Artmann.Net.Server
         // A command that throws is refused: whoever sent it hears why, and the server runs on.
         public AdminResult Execute(string command, string? argument)
         {
+            // As it is listed, whatever the case it was typed in.
+            command = Commands.Find(command)?.name ?? command;
+
             // What a command changed now would not be in the save.
             if (IsStopping && command != AdminCommands.Stop)
             {
@@ -157,48 +158,76 @@ namespace Artmann.Net.Server
 
         private AdminResult Promote(NetPlayer player)
         {
-            var key = _passwordProof.NewAdminKey();
-            if (_promotedKeys.TryGetValue(player.id, out var oldKey))
+            // admins.json lists them by name, and demote finds them by it later.
+            if (string.IsNullOrWhiteSpace(player.name))
             {
-                _setup.admins.Replace(oldKey, player.name, key);
-            }
-            else
-            {
-                _setup.admins.Add(player.name, key);
+                return AdminResult.Refused($"Player {player.id} has no name, so they can't be promoted.");
             }
 
-            _promotedKeys[player.id] = key;
+            // One key for each player: an older one, also from an earlier join, goes.
+            var key = _passwordProof.NewAdminKey();
+            _setup.admins.Replace(_session.AdminKeyOf(player.id) ?? key, player.name, key);
             _session.GrantAdmin(player.id, key);
             return AdminResult.Done($"{player.name} is admin, on later joins too.");
         }
 
-        // By a promoted name, or a player on now (also one who logged in with the password).
-        // A player on now loses only their own key and admin; names aren't unique.
+        // A player on now, or a promoted name. The first loses their own key only: names aren't unique. Whoever is on
+        // with a key that goes loses admin too, whatever they are called now.
         private AdminResult Demote(string who)
         {
-            var player = Find(who);
+            if (string.IsNullOrWhiteSpace(who))
+            {
+                return NobodyNamed();
+            }
+
+            var players = Find(who);
+            if (players.Count > 1)
+            {
+                // The others called the same have nothing to lose. With no admin among them it is the promoted name.
+                players = players.Where(player => player.isAdmin).ToList();
+            }
+
+            if (players.Count > 1)
+            {
+                return Ambiguous(who, players);
+            }
+
+            var player = players.FirstOrDefault();
             var name = player?.name ?? who;
-            bool isDemoted;
-            if (player != null && _promotedKeys.TryGetValue(player.id, out var key) && _setup.admins.RemoveKey(key))
+            var keys = KeysToRemove(player, name);
+            var isRemoved = _setup.admins.RemoveKeys(keys);
+            var admins = _session.Players.Where(other => other.isAdmin && (other == player || keys.Any(key => IsKeyOf(other, key)))).ToList();
+            foreach (var admin in admins)
             {
-                _promotedKeys.Remove(player.id);
-                isDemoted = true;
-            }
-            else
-            {
-                // Not on, or promoted in an earlier session: only the name tells which entry.
-                isDemoted = _setup.admins.Remove(name);
+                _session.RevokeAdmin(admin.id);
             }
 
-            if (player?.isAdmin == true)
-            {
-                _session.RevokeAdmin(player.id);
-                isDemoted = true;
-            }
-
-            return isDemoted
+            return isRemoved || admins.Count > 0
                 ? AdminResult.Done($"{name} is no longer admin.")
                 : AdminResult.Refused($"'{who}' is not an admin. 'admins' lists them.");
+        }
+
+        private List<byte[]> KeysToRemove(NetPlayer? player, string name)
+        {
+            if (player != null && _session.AdminKeyOf(player.id) is { } own)
+            {
+                return [own];
+            }
+
+            // Not on, or on without a key: only the name tells which entry. An admin by password leaves the entries
+            // that others are on with.
+            var keys = _setup.admins.KeysOf(name);
+            if (player?.isAdmin == true)
+            {
+                keys.RemoveAll(key => _session.Players.Any(other => IsKeyOf(other, key)));
+            }
+
+            return keys;
+        }
+
+        private bool IsKeyOf(NetPlayer player, byte[] key)
+        {
+            return _session.AdminKeyOf(player.id)?.AsSpan().SequenceEqual(key) == true;
         }
 
         private AdminResult Admins()
@@ -216,15 +245,37 @@ namespace Artmann.Net.Server
 
         private AdminResult OnPlayer(string who, Func<NetPlayer, AdminResult> run)
         {
-            var player = Find(who);
-            return player != null ? run(player) : AdminResult.Refused($"No player '{who}'. 'players' lists who is on.");
+            if (string.IsNullOrWhiteSpace(who))
+            {
+                return NobodyNamed();
+            }
+
+            var players = Find(who);
+            return players.Count switch
+            {
+                0 => AdminResult.Refused($"No player '{who}'. 'players' lists who is on."),
+                1 => run(players[0]),
+                _ => Ambiguous(who, players),
+            };
         }
 
-        // By id, or by name when no id matches.
-        private NetPlayer? Find(string who)
+        // By id, or by name when no id matches: an id always works, whatever others call themselves.
+        private List<NetPlayer> Find(string who)
         {
             var player = int.TryParse(who, out var id) ? _session.FindPlayer(id) : null;
-            return player ?? _session.Players.FirstOrDefault(other => string.Equals(other.name, who, StringComparison.OrdinalIgnoreCase));
+            return player != null
+                ? [player]
+                : _session.Players.Where(other => string.Equals(other.name, who, StringComparison.OrdinalIgnoreCase)).ToList();
+        }
+
+        private static AdminResult NobodyNamed()
+        {
+            return AdminResult.Refused("Say which player, by name or id.");
+        }
+
+        private static AdminResult Ambiguous(string who, List<NetPlayer> players)
+        {
+            return AdminResult.Refused($"{players.Count} players are called '{who}'. Use an id: {string.Join(", ", players.Select(player => player.id))}.");
         }
 
         // For the commands that write bans.json or admins.json. A write that failed was rolled back.

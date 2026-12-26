@@ -206,14 +206,28 @@ namespace Artmann.Net.Replication
         private int WriteSections(Reader reader, ulong upTo)
         {
             var count = 0;
-            foreach (var section in _sections)
+            var i = 0;
+            try
             {
-                _section.ResetWrittenCount();
-                if (section.Write(reader, upTo, _section))
+                for (; i < _sections.Count; i++)
                 {
-                    WriteNamed(section.Name, _section.WrittenSpan);
-                    count++;
+                    _section.ResetWrittenCount();
+                    if (_sections[i].Write(reader, upTo, _section))
+                    {
+                        WriteNamed(_sections[i].Name, _section.WrittenSpan);
+                        count++;
+                    }
                 }
+            }
+            catch
+            {
+                // The game's code threw. The reader gets nothing, so its next update has all of this one.
+                for (; i >= 0; i--)
+                {
+                    _sections[i].UndoWrite(reader);
+                }
+
+                throw;
             }
 
             return count;

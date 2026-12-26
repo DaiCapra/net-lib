@@ -14,7 +14,7 @@ namespace Artmann.Net.Steam
         private readonly SteamMessageReader _reader = new();
         private readonly Queue<ITransport> _accepted = new();
         private readonly Dictionary<uint, SteamLink> _links = new();
-        private readonly int _maxMessageBytes;
+        private readonly NetLimits _limits;
         private HSteamListenSocket _socket = HSteamListenSocket.Invalid;
         private HSteamNetPollGroup _pollGroup = HSteamNetPollGroup.Invalid;
 
@@ -24,15 +24,23 @@ namespace Artmann.Net.Steam
         // limits: null takes the defaults.
         public SteamListener(NetLimits? limits = null)
         {
-            _maxMessageBytes = (limits ?? new NetLimits()).maxClientMessageBytes;
+            _limits = limits ?? new NetLimits();
         }
 
-        // False when Steam would not open the listen socket.
+        // False when Steam would not open the listen socket, or is not running.
         public bool Start()
         {
-            var options = SteamLink.Options();
-            _socket = SteamNetworkingSockets.CreateListenSocketP2P(VirtualPort, options.Length, options);
-            _pollGroup = SteamNetworkingSockets.CreatePollGroup();
+            try
+            {
+                var options = SteamLink.Options(_limits);
+                _socket = SteamNetworkingSockets.CreateListenSocketP2P(VirtualPort, options.Length, options);
+                _pollGroup = SteamNetworkingSockets.CreatePollGroup();
+            }
+            catch (Exception exception) when (SteamLink.IsNoSteam(exception))
+            {
+                return false;
+            }
+
             var isOpen = _socket != HSteamListenSocket.Invalid && _pollGroup != HSteamNetPollGroup.Invalid;
             if (!isOpen)
             {
@@ -80,17 +88,28 @@ namespace Artmann.Net.Steam
 
             _links.Clear();
             _accepted.Clear();
+            CloseSockets();
+            _socket = HSteamListenSocket.Invalid;
+            _pollGroup = HSteamNetPollGroup.Invalid;
+        }
 
-            if (_socket != HSteamListenSocket.Invalid)
+        // Steam may have shut down first, and closed them itself.
+        private void CloseSockets()
+        {
+            try
             {
-                SteamNetworkingSockets.CloseListenSocket(_socket);
-                _socket = HSteamListenSocket.Invalid;
+                if (_socket != HSteamListenSocket.Invalid)
+                {
+                    SteamNetworkingSockets.CloseListenSocket(_socket);
+                }
+
+                if (_pollGroup != HSteamNetPollGroup.Invalid)
+                {
+                    SteamNetworkingSockets.DestroyPollGroup(_pollGroup);
+                }
             }
-
-            if (_pollGroup != HSteamNetPollGroup.Invalid)
+            catch (Exception exception) when (SteamLink.IsNoSteam(exception))
             {
-                SteamNetworkingSockets.DestroyPollGroup(_pollGroup);
-                _pollGroup = HSteamNetPollGroup.Invalid;
             }
         }
 
@@ -129,7 +148,7 @@ namespace Artmann.Net.Steam
                 return;
             }
 
-            _links[connection.m_HSteamNetConnection] = new SteamLink(connection, steamId, _maxMessageBytes);
+            _links[connection.m_HSteamNetConnection] = new SteamLink(connection, steamId, _limits.maxClientMessageBytes, _limits.maxSnapshotBytes);
         }
 
         // Connected: from here the host may read and send.

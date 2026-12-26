@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO.Pipes;
 using System.Text;
 using System.Text.Json;
@@ -82,6 +83,87 @@ namespace Artmann.Net.Server.Tests
                 Frames(() => read.IsCompleted);
                 Assert.That(read.Result, Does.Contain("not understood"));
             }
+
+            Assert.That(SendWhileRunning(new AdminRequest { command = "status" }, out _), Is.EqualTo(AdminClient.Done));
+        }
+
+        [Test]
+        public void Too_Long_A_Request_Is_Refused()
+        {
+            server.Channel.Open(Id, folder);
+
+            var exitCode = SendWhileRunning(new AdminRequest { command = "kick", argument = new string('a', 100000) }, out var result);
+
+            Assert.That(exitCode, Is.EqualTo(AdminClient.Refused));
+            Assert.That(result.message, Does.Contain("not understood"));
+        }
+
+        [Test]
+        public void Client_That_Sends_Nothing_Holds_Up_Nobody()
+        {
+            server.Channel.Open(Id, folder);
+            using var silent = new NamedPipeClientStream(".", AdminAddress.For(Id, folder), PipeDirection.InOut);
+            silent.Connect(2000);
+
+            Assert.That(SendWhileRunning(new AdminRequest { command = "status" }, out _), Is.EqualTo(AdminClient.Done));
+
+            var closing = Stopwatch.StartNew();
+            server.Channel.Close(AdminResult.Done("Stopped."));
+            Assert.That(closing.ElapsedMilliseconds, Is.LessThan(900), "the stop waited for the silent client");
+        }
+
+        [Test]
+        public void Data_That_Is_No_Json_Is_Told()
+        {
+            var endless = new List<object>();
+            endless.Add(endless);
+            server.Dispose();
+            game = new DataServer { data = endless };
+            server = new DedicatedServer(game, setup, loop, logger);
+            server.Channel.Open(Id, folder);
+
+            SendWhileRunning(new AdminRequest { command = "mode", argument = "Up" }, out var result);
+
+            Assert.That(result.ok, Is.False);
+            Assert.That(result.message, Does.Contain("its answer could not be sent"));
+            Assert.That(logger.lines, Has.Some.StartsWith("Error"));
+        }
+
+        // As when the server is killed.
+        [Test]
+        public void Connection_That_Ends_Without_An_Answer_Is_Told()
+        {
+            using var pipe = new NamedPipeServerStream(AdminAddress.For(Id, folder), PipeDirection.InOut, 1,
+                PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+            var send = Send(new AdminRequest { command = "status" });
+            pipe.WaitForConnection();
+            pipe.Dispose();
+
+            Assert.That(send.Wait(5000), Is.True);
+            Assert.That(send.Result.exitCode, Is.EqualTo(AdminClient.Refused));
+            Assert.That(send.Result.answer.message, Does.StartWith("The server did not answer"));
+        }
+
+        [Test]
+        public void Second_Server_On_The_Folder_Leaves_The_First_Reachable()
+        {
+            server.Channel.Open(Id, folder);
+            var second = new AdminChannel(server.Admin, loop.MainThread, logger);
+
+            Assert.That(() => second.Open(Id, folder), Throws.InstanceOf<ServerConfigException>());
+            second.Close(AdminResult.Refused("Stopped."));
+            second.Dispose();
+
+            Assert.That(SendWhileRunning(new AdminRequest { command = "status" }, out _), Is.EqualTo(AdminClient.Done));
+        }
+
+        [Test]
+        [Platform(Exclude = "Win")]
+        public void Socket_Of_A_Killed_Server_Is_Replaced()
+        {
+            File.WriteAllText(AdminAddress.For(Id, folder), "");
+
+            server.Channel.Open(Id, folder);
 
             Assert.That(SendWhileRunning(new AdminRequest { command = "status" }, out _), Is.EqualTo(AdminClient.Done));
         }
@@ -233,6 +315,17 @@ namespace Artmann.Net.Server.Tests
 
             Assert.That(send.Wait(5000), Is.True, "the CLI was left waiting");
             Assert.That(send.Result.answer.message, Is.EqualTo("Saved."));
+        }
+
+        // Its commands answer with data.
+        private class DataServer : CounterServer, IServerGame
+        {
+            public object data;
+
+            AdminResult IServerGame.Execute(string command, string argument)
+            {
+                return AdminResult.Done($"Did {command}.", data);
+            }
         }
 
         private Task<(int exitCode, AdminResult answer)> Send(AdminRequest request)

@@ -39,6 +39,148 @@ namespace Artmann.Net.Replication.Tests
             Assert.That(client.things.calls, Is.EqualTo(new[] { "changed 1 -a", "changed 1 a" }));
         }
 
+        // The write sends the part while it is back, and no scan sees that.
+        [Test]
+        public void Gone_Part_Sent_While_It_Was_Back_Is_Told_Again()
+        {
+            var host = new SmallGame();
+            var client = new SmallGame();
+            host.things.Set(1, "a", "0");
+            host.things.Set(1, "b", "0");
+            host.Join(0, client);
+            host.things.rows[1].Remove("a");
+            host.replicator.Scan();
+            host.things.Set(1, "a", "0");
+            host.Send(0, client);
+            host.things.rows[1].Remove("a");
+
+            host.Round(client);
+
+            Assert.That(client.things.calls, Is.EqualTo(new[] { "changed 1 a", "changed 1 b -a" }));
+            Assert.That(client.Dump(), Is.EqualTo(host.Dump()));
+        }
+
+        [Test]
+        public void Gone_Parts_Are_Dropped_When_Every_Reader_Has_Passed_Them()
+        {
+            var writer = new PartWriter(new NameTable());
+            var row = new RowStamp();
+            for (var version = 1UL; version <= 10; version++)
+            {
+                writer.Oldest = version - 1;
+                writer.StartCompare(row, version);
+                writer.Begin($"part{version}");
+                writer.Begin("same");
+                writer.EndCompare();
+            }
+
+            Assert.That(row.parts.Take(row.count).Select(part => part.name), Is.EquivalentTo(new[] { "part9", "part10", "same" }));
+        }
+
+        [Test]
+        public void Gone_Part_Reaches_A_Reader_That_Is_Behind()
+        {
+            var host = new SmallGame();
+            var fast = new SmallGame();
+            var slow = new SmallGame();
+            host.things.Set(1, "a", "0");
+            host.things.Set(1, "b", "0");
+            host.Join(0, fast);
+            host.Join(1, slow);
+            host.things.rows[1].Remove("a");
+            for (var i = 0; i < 3; i++)
+            {
+                host.Round(fast);
+            }
+
+            host.Send(1, slow);
+            Assert.That(slow.Dump(), Is.EqualTo(host.Dump()));
+
+            // Now it is dropped, and comes back as a new one.
+            host.Round(fast, slow);
+            host.things.Set(1, "a", "0");
+            host.Round(fast, slow);
+
+            Assert.That(fast.Dump(), Is.EqualTo(host.Dump()));
+            Assert.That(slow.Dump(), Is.EqualTo(host.Dump()));
+        }
+
+        [Test]
+        public void Row_Without_Parts_That_Was_Away_During_The_Write_Is_Sent()
+        {
+            var host = new SmallGame();
+            var client = new SmallGame();
+            host.Join(0, client);
+            host.things.rows[1] = new();
+            host.replicator.Scan();
+            host.things.rows.Remove(1);
+            Assert.That(host.replicator.Write(0), Is.Null);
+            host.things.rows[1] = new();
+
+            host.Round(client);
+
+            Assert.That(client.things.calls, Is.EqualTo(new[] { "added 1" }));
+        }
+
+        // Sweep 0: the rows are touched. 2: they are in the slice of the scan that throws.
+        [TestCase(0)]
+        [TestCase(1)]
+        [TestCase(2)]
+        public void Scan_That_Threw_Is_Done_Over(int sweep)
+        {
+            var rows = new PartRows();
+            var copy = new PartRows();
+            foreach (var each in new[] { rows, copy })
+            {
+                each.Set(2, "a", "0");
+                each.Set(4, "a", "0");
+                each.Set(4, "bad", "0");
+            }
+
+            var host = new Replicator();
+            var client = new Replicator();
+            var table = host.AddCompared("things", rows, sweep);
+            client.AddCompared("things", copy);
+            client.Start(host.Join(0));
+            rows.rows.Remove(2);
+            rows.Set(4, "a", "1");
+            rows.failing.Add("bad");
+            table.Touch(2);
+            table.Touch(4);
+            Assert.Throws<InvalidOperationException>(() => host.Scan());
+            rows.failing.Clear();
+
+            host.Scan();
+
+            Assert.That(client.Apply(host.Write(0)), Is.True);
+            Assert.That(copy.Dump(), Is.EqualTo(rows.Dump()));
+        }
+
+        [Test]
+        public void Row_Whose_Finding_Threw_Is_Found_Again()
+        {
+            var host = Host(sweep: 0, rows: 3, out var client);
+            var isFailing = true;
+            host.itemTable.Found = (id, item) =>
+            {
+                if (isFailing)
+                {
+                    throw new InvalidOperationException("Failing find.");
+                }
+
+                host.itemTable.Touch(3);
+            };
+            host.items[3] = "beside 20";
+            host.items[20] = "new";
+            host.itemTable.Touch(20);
+            Assert.Throws<InvalidOperationException>(() => host.replicator.Scan());
+            isFailing = false;
+
+            host.Round(client);
+
+            Assert.That(client.Dump(), Is.EqualTo(host.Dump()));
+        }
+
         [Test]
         public void New_Row_Without_Parts_Is_Sent()
         {

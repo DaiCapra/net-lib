@@ -17,8 +17,16 @@ namespace Artmann.Net.Steam
         // Give snapshots more room in Steam's send queue. The backlog handles overflow.
         private const int SendBufferBytes = 16 * 1024 * 1024;
 
-        // A player whose backlog grows past this has stopped reading; the link closes.
-        private const int MaxBacklogBytes = 64 * 1024 * 1024;
+        // Steam took nothing of a waiting backlog for this long: the player has stopped reading, and the link closes.
+        // Long enough for one frame on a very slow line.
+        public const int StallMs = 60 * 1000;
+
+        // Both ends of Steam's send rate, in bytes a second. Steam takes the same for both as a fixed rate, and can
+        // take zero as its slowest one (1 KB/s) instead of as no limit.
+        private const int SendRateBytes = 4 * 1024 * 1024;
+
+        // The backlog holds a whole world, sent at once, and this much more. Past that the link closes.
+        private const int BacklogRoomBytes = 64 * 1024 * 1024;
 
         private readonly HSteamNetConnection _connection;
         private readonly MessageSplitter _splitter;
@@ -26,17 +34,27 @@ namespace Artmann.Net.Steam
 
         // Frames Steam had no room for yet, in order. Later frames wait behind them.
         private readonly Queue<byte[]> _backlog = new();
+        private readonly long _maxBacklogBytes;
         private long _backlogBytes;
+
+        // When Steam last took a frame, or the backlog began.
+        private long _movedAt;
 
         // One outgoing frame at a time; Steam copies it when sending.
         private readonly byte[] _frame;
         private bool _closed;
 
+        // Steam says the connection has ended, but not here why: nothing more is sent, and whoever reads the
+        // connection's state closes the link with the reason.
+        private bool _isLost;
+
         // maxReceiveBytes: the largest message the other side may send this one
         // (NetLimits.maxClientMessageBytes on the host, maxHostMessageBytes on a client).
-        public SteamLink(HSteamNetConnection connection, ulong steamId, int maxReceiveBytes)
+        // maxWorldBytes: the largest world that may wait to be sent (NetLimits.maxSnapshotBytes).
+        public SteamLink(HSteamNetConnection connection, ulong steamId, int maxReceiveBytes, int maxWorldBytes = PartAssembly.MaxBytes)
         {
             _connection = connection;
+            _maxBacklogBytes = (long)maxWorldBytes + BacklogRoomBytes;
             _splitter = new MessageSplitter(MessageSplitter.DefaultLimit, maxReceiveBytes);
             _frame = new byte[_splitter.Limit];
             Address = steamId.ToString();
@@ -63,25 +81,31 @@ namespace Artmann.Net.Steam
         }
 
         // The options for a listen socket or a connection: its links get these too.
-        public static SteamNetworkingConfigValue_t[] Options()
+        public static SteamNetworkingConfigValue_t[] Options(NetLimits limits)
         {
             return new[]
             {
                 IntOption(ESteamNetworkingConfigValue.k_ESteamNetworkingConfig_SendBufferSize, SendBufferBytes),
-                // Zero leaves Steam's bandwidth estimation without an application rate clamp.
-                IntOption(ESteamNetworkingConfigValue.k_ESteamNetworkingConfig_SendRateMin, 0),
-                IntOption(ESteamNetworkingConfigValue.k_ESteamNetworkingConfig_SendRateMax, 0),
+                IntOption(ESteamNetworkingConfigValue.k_ESteamNetworkingConfig_SendRateMin, SendRateBytes),
+                IntOption(ESteamNetworkingConfigValue.k_ESteamNetworkingConfig_SendRateMax, SendRateBytes),
+                IntOption(ESteamNetworkingConfigValue.k_ESteamNetworkingConfig_TimeoutConnected, limits.disconnectTimeoutMs),
             };
+        }
+
+        // What Steamworks.NET throws when the Steam API isn't running, or its dll isn't there.
+        internal static bool IsNoSteam(Exception exception)
+        {
+            return exception is InvalidOperationException or DllNotFoundException;
         }
 
         public void Send(byte[] message)
         {
             var count = _splitter.FrameCount(message.Length);
-            for (var i = 0; i < count && !_closed; i++)
+            for (var i = 0; i < count && !_closed && !_isLost; i++)
             {
                 var length = _splitter.WriteFrame(message, i, _frame);
                 var isSent = _backlog.Count == 0 && TrySend(_frame, length);
-                if (!isSent && !_closed)
+                if (!isSent && !_closed && !_isLost)
                 {
                     Hold(length);
                 }
@@ -91,9 +115,14 @@ namespace Artmann.Net.Steam
         // Hands waiting frames to Steam as it makes room. Call every frame.
         public void Flush()
         {
-            while (!_closed && _backlog.TryPeek(out var frame) && TrySend(frame, frame.Length))
+            while (!_closed && !_isLost && _backlog.TryPeek(out var frame) && TrySend(frame, frame.Length))
             {
                 _backlogBytes -= _backlog.Dequeue().Length;
+            }
+
+            if (!_closed && _backlog.Count > 0 && NowMs - _movedAt > StallMs)
+            {
+                Close();
             }
         }
 
@@ -102,7 +131,8 @@ namespace Artmann.Net.Steam
             return _inbox.TryDequeue(out message);
         }
 
-        // Lets what is still being sent go out first, so a refusal reaches the player.
+        // Lets what is still being sent go out first, so a refusal reaches the player. Not when the host stops: its
+        // listen socket closes right after, and would cut off a link that still waits, with its reason unsent.
         public void Close(NetDisconnectReason reason = NetDisconnectReason.Unknown)
         {
             if (_closed)
@@ -111,16 +141,17 @@ namespace Artmann.Net.Steam
             }
 
             _closed = true;
+            var isHostStopping = reason is NetDisconnectReason.LobbyClosed or NetDisconnectReason.HostClosed or NetDisconnectReason.StartFailed;
 
             // What still waits goes to Steam before the linger, so a refusal still arrives.
-            while (_backlog.TryPeek(out var frame) && SendToSteam(frame, frame.Length) == EResult.k_EResultOK)
+            while (!isHostStopping && _backlog.TryPeek(out var frame) && SendToSteam(frame, frame.Length) == EResult.k_EResultOK)
             {
                 BytesSent += _backlog.Dequeue().Length;
             }
 
             ClearBacklog();
             var code = reason == NetDisconnectReason.Unknown ? 0 : CloseReasonBase + (int)reason;
-            SteamNetworkingSockets.CloseConnection(_connection, code, "closed", true);
+            CloseInSteam(code, linger: !isHostStopping);
         }
 
         // The reason in the far end's Close. Unknown for Steam's own end reasons.
@@ -146,9 +177,14 @@ namespace Artmann.Net.Steam
         }
 
         // The first `length` bytes of `frame` came off the wire (the buffer is reused).
-        // Anything that isn't ours closes the link.
+        // Anything that isn't ours closes the link, and what came behind it is not read.
         public void OnFrame(byte[] frame, int length)
         {
+            if (_closed)
+            {
+                return;
+            }
+
             BytesReceived += length;
 
             var result = _splitter.Join(frame, length, out var message);
@@ -169,10 +205,17 @@ namespace Artmann.Net.Steam
             if (result == EResult.k_EResultOK)
             {
                 BytesSent += length;
+                _movedAt = NowMs;
                 return true;
             }
 
-            if (result != EResult.k_EResultLimitExceeded)
+            // The far end closed it. Closing here too would lose its reason and what it sent last.
+            if (result == EResult.k_EResultNoConnection)
+            {
+                _isLost = true;
+                ClearBacklog();
+            }
+            else if (result != EResult.k_EResultLimitExceeded)
             {
                 Close();
             }
@@ -180,7 +223,10 @@ namespace Artmann.Net.Steam
             return false;
         }
 
-        private EResult SendToSteam(byte[] buffer, int length)
+        // The clock of StallMs. Virtual, like the two calls to Steam below, for tests without Steam.
+        protected virtual long NowMs => Environment.TickCount64;
+
+        protected virtual EResult SendToSteam(byte[] buffer, int length)
         {
             var pinned = GCHandle.Alloc(buffer, GCHandleType.Pinned);
             try
@@ -192,18 +238,39 @@ namespace Artmann.Net.Steam
                     Constants.k_nSteamNetworkingSend_Reliable,
                     out _);
             }
+            catch (Exception exception) when (IsNoSteam(exception))
+            {
+                return EResult.k_EResultInvalidState;
+            }
             finally
             {
                 pinned.Free();
             }
         }
 
+        // Steam may have shut down first, and its connections with it.
+        protected virtual void CloseInSteam(int code, bool linger)
+        {
+            try
+            {
+                SteamNetworkingSockets.CloseConnection(_connection, code, "closed", linger);
+            }
+            catch (Exception exception) when (IsNoSteam(exception))
+            {
+            }
+        }
+
         // The frame in _frame waits for Steam to make room.
         private void Hold(int length)
         {
+            if (_backlog.Count == 0)
+            {
+                _movedAt = NowMs;
+            }
+
             _backlog.Enqueue(_frame.AsSpan(0, length).ToArray());
             _backlogBytes += length;
-            if (_backlogBytes > MaxBacklogBytes)
+            if (_backlogBytes > _maxBacklogBytes)
             {
                 Close();
             }

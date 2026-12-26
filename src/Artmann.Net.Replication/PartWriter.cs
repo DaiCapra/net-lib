@@ -22,6 +22,9 @@ namespace Artmann.Net.Replication
         private ulong _since;
         private bool _whole;
 
+        // The row was stale when its compare began: every part counts as changed.
+        private bool _wasStale;
+
         // The open part. -1 before the first.
         private int _part;
 
@@ -33,6 +36,9 @@ namespace Artmann.Net.Replication
         {
             _names = names;
         }
+
+        // No reader asks for changes up to here again, so a compare drops the parts gone by then.
+        internal ulong Oldest { get; set; }
 
         // Write the part's bytes to the result.
         public IBufferWriter<byte> Begin(string name)
@@ -64,25 +70,46 @@ namespace Artmann.Net.Replication
             Start(row);
             _into = null;
             _version = version;
+
+            // Until the end: a compare that threw has stamped some parts already, and is done over.
+            _wasStale = row.stale;
+            row.stale = true;
         }
 
         // True when a part changed, came or went.
         internal bool EndCompare()
         {
             Close();
+            var kept = 0;
             for (var i = 0; i < _row.count; i++)
             {
+                // One gone before counts too in a stale row: it may have been sent when it was back for a while.
                 ref var part = ref _row.parts[i];
-                if (!part.seen && !part.gone)
+                if (!part.seen && (!part.gone || _wasStale))
                 {
                     part.gone = true;
                     part.version = _version;
                     _found = true;
                 }
+
+                if (part.gone && part.version <= Oldest)
+                {
+                    continue;
+                }
+
+                if (kept != i)
+                {
+                    _row.parts[kept] = part;
+                }
+
+                kept++;
             }
 
+            _row.count = kept;
             _row.stale = false;
-            return _found;
+
+            // A stale row without parts may not have been sent at all.
+            return _found || _wasStale;
         }
 
         internal void StartWrite(RowStamp row, ulong since, bool whole, IBufferWriter<byte> into)
@@ -167,7 +194,7 @@ namespace Artmann.Net.Replication
                 _found = true;
                 _row.stale |= isChanged;
             }
-            else if (isChanged || _row.stale)
+            else if (isChanged || _wasStale)
             {
                 part.hash = hash;
                 part.version = _version;
@@ -218,7 +245,8 @@ namespace Artmann.Net.Replication
                 Array.Resize(ref _row.parts, _row.count * 2);
             }
 
-            _row.parts[_row.count].name = name;
+            // Whole: a dropped part can have stood here.
+            _row.parts[_row.count] = new PartStamp { name = name };
             return _row.count++;
         }
     }

@@ -7,6 +7,9 @@ namespace Artmann.Net.LiteNet
     // Events arrive only inside PollEvents, on the caller's thread.
     public abstract class LiteNetSocket : INetStats
     {
+        // What one packet carries of a frame, at the smallest MTU.
+        internal static readonly int PacketBytes = NetConstants.InitialMtu - NetConstants.FragmentedHeaderTotalSize;
+
         protected readonly NetManager manager;
 
         protected LiteNetSocket(NetLimits limits)
@@ -21,6 +24,9 @@ namespace Artmann.Net.LiteNet
                 EnableStatistics = true,
                 DisconnectTimeout = limits.disconnectTimeoutMs,
                 ChannelsCount = ChannelStripes.Channels,
+
+                // One frame's worth: the far end picks the number, and LiteNetLib makes room for it before the packets come.
+                MaxFragmentsCount = (ushort)((ChannelStripes.FrameBytes + PacketBytes - 1) / PacketBytes),
             };
         }
 

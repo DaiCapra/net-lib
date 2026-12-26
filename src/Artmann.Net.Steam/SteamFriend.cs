@@ -95,11 +95,13 @@ namespace Artmann.Net.Steam
             }
         }
 
+        // Only the keys set here: the game may have its own.
         public void ClearHosting()
         {
             if (_steam.IsAvailable)
             {
-                SteamFriends.ClearRichPresence();
+                SteamFriends.SetRichPresence(ConnectKey, "");
+                SteamFriends.SetRichPresence(LockedKey, "");
             }
         }
 

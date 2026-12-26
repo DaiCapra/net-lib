@@ -119,6 +119,80 @@ namespace Artmann.Net.Tests
             Assert.That(links.Count(link => link.IsConnected), Is.LessThan(links.Count));
         }
 
+        // A line break or an escape code could forge a log line or steer the server's console.
+        [Test]
+        public void Name_Is_Stripped_Of_Control_And_Format_Characters()
+        {
+            var link = OpenLink();
+            SendHello(link, ReadChallenge(link), Password, "\u001b[2JB\r\no\u202e\u2028 \U0001F600\n");
+
+            Frames(3);
+
+            Assert.That(host.Players.Single(player => !player.isHost).name, Is.EqualTo("[2JBo \U0001F600"));
+        }
+
+        // The host was busy: what came meanwhile is within the client's rate.
+        [Test]
+        public void Client_That_Kept_Its_Rate_Through_A_Long_Host_Frame_Stays()
+        {
+            const int stallSeconds = 10;
+            var client = Join();
+            for (var i = 0; i < stallSeconds * PeerBudget.FramesPerSecond; i++)
+            {
+                client.session.SendMessage(new byte[] { 1 });
+            }
+
+            Frame(stallSeconds);
+
+            Assert.That(client.session.State, Is.EqualTo(NetClientState.Joined));
+            Assert.That(game.log.Count, Is.EqualTo(stallSeconds * PeerBudget.FramesPerSecond));
+        }
+
+        [Test]
+        public void Peer_That_Came_During_A_Long_Host_Frame_Has_Time_To_Say_Hello()
+        {
+            var client = Connect();
+
+            Frame(60f);
+            FramesUntil(() => client.session.State == NetClientState.Ready, 5);
+
+            Assert.That(client.session.State, Is.EqualTo(NetClientState.Ready));
+        }
+
+        [Test]
+        public void Peer_Refused_In_A_Long_Host_Frame_Has_Time_To_Read_Why()
+        {
+            var link = OpenLink();
+            var challenge = ReadChallenge(link);
+            SendHello(link, challenge, "nope");
+
+            Frame(60f);
+            Assert.That(link.IsConnected, Is.True);
+
+            Frame(60f);
+            Assert.That(link.IsConnected, Is.False);
+        }
+
+        // A client sends neither before it has the world, and in a lobby there may be none.
+        [Test]
+        public void Command_And_Message_Before_The_World_Do_Not_Reach_The_Game()
+        {
+            host.OpenLobby();
+            var link = OpenLink();
+            SendHello(link, ReadChallenge(link), Password);
+            link.Send(frames.EncodePlain(NetMessageKind.Command, new CommandMessage { request = 1, bytes = new byte[] { 5 } }));
+            link.Send(frames.Wrap(NetMessageKind.Message, new byte[] { 1 }));
+            Frames(2);
+            host.Reply(1, 1, Array.Empty<byte>());
+
+            host.StartGame();
+            Frames(3);
+
+            Assert.That(link.IsConnected, Is.True);
+            Assert.That(game.log, Is.Empty);
+            Assert.That(Received(link, NetMessageKind.Reply), Is.Empty);
+        }
+
         // Answers the host's challenge by hand, like ClientSession does.
         private void SendHello(ITransport link, ChallengeMessage challenge, string password, string name = "Hardening")
         {

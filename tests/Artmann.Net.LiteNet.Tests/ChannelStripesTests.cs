@@ -94,11 +94,47 @@ namespace Artmann.Net.LiteNet.Tests
             var receiver = new ChannelStripes(100 * 1024);
             var frame = new byte[60 * 1024];
 
-            var first = receiver.Receive(1, frame, 0, frame.Length);
-            var second = receiver.Receive(2, frame, 0, frame.Length);
+            var held = 0;
+            while (held <= ChannelStripes.MinEarlyBytes && receiver.Receive(1, frame, 0, frame.Length))
+            {
+                held += frame.Length;
+            }
 
-            Assert.That(first, Is.True);
-            Assert.That(second, Is.False);
+            Assert.That(held, Is.InRange(ChannelStripes.MinEarlyBytes / 2, ChannelStripes.MinEarlyBytes));
+        }
+
+        // Many small messages behind one lost packet are not a far end gone bad.
+        [Test]
+        public void Small_Messages_Ahead_May_Pass_The_Message_Limit()
+        {
+            var sent = Enumerable.Range(0, 200).Select(i => Message(100, (byte)i)).ToArray();
+            var frames = Send(sent);
+            var receiver = new ChannelStripes(1024);
+
+            var late = frames.Where(f => f.channel == 0);
+            var ok = true;
+            foreach (var frame in frames.Where(f => f.channel != 0).Concat(late))
+            {
+                ok &= receiver.Receive(frame.channel, frame.bytes, 0, frame.bytes.Length);
+            }
+
+            var received = new List<byte[]>();
+            while (receiver.TryTake(out var message))
+            {
+                received.Add(message);
+            }
+
+            Assert.That(ok, Is.True);
+            Assert.That(received, Is.EqualTo(sent));
+        }
+
+        [TestCase(0)]
+        [TestCase(1)]
+        public void Empty_Frame_Is_Refused(byte channel)
+        {
+            var receiver = new ChannelStripes(MaxBytes);
+
+            Assert.That(receiver.Receive(channel, new byte[1], 0, 0), Is.False);
         }
 
         private static List<Frame> Send(byte[][] messages)

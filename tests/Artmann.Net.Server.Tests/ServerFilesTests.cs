@@ -3,8 +3,8 @@ namespace Artmann.Net.Server.Tests
     // bans.json and admins.json.
     public class ServerFilesTests : FolderTestBase
     {
-        private static readonly byte[] First = { 1, 2, 3 };
-        private static readonly byte[] Second = { 4, 5, 6 };
+        private static readonly byte[] First = Enumerable.Repeat((byte)1, 32).ToArray();
+        private static readonly byte[] Second = Enumerable.Repeat((byte)2, 32).ToArray();
 
         [Test]
         public void No_File_Bans_Nobody_And_Writes_Nothing()
@@ -56,6 +56,49 @@ namespace Artmann.Net.Server.Tests
             Assert.That(() => BanFile.Load(folder), Throws.InstanceOf<ServerConfigException>().With.Message.Contains(BanFile.FileName));
         }
 
+        [TestCase("{\"addresses\": [null]}")]
+        [TestCase("{\"addresses\": [\" \"]}")]
+        [TestCase("{\"address\": [\"1.2.3.4\"]}")]
+        public void Wrong_Ban_File_Stops_The_Start(string text)
+        {
+            Write(BanFile.FileName, text);
+
+            Assert.That(() => BanFile.Load(folder), Throws.InstanceOf<ServerConfigException>().With.Message.Contains(BanFile.FileName));
+        }
+
+        // Passwords and admin keys are in them. A mode the owner chose stays.
+        [Test]
+        [Platform(Exclude = "Win")]
+        public void Written_File_Is_For_The_Servers_User_Only()
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                return;
+            }
+
+            var path = Path.Combine(folder, BanFile.FileName);
+            var bans = BanFile.Load(folder);
+            bans.Ban("1.2.3.4");
+            Assert.That(File.GetUnixFileMode(path), Is.EqualTo(UnixFileMode.UserRead | UnixFileMode.UserWrite));
+
+            var chosen = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.GroupWrite;
+            File.SetUnixFileMode(path, chosen);
+            bans.Ban("5.6.7.8");
+            Assert.That(File.GetUnixFileMode(path), Is.EqualTo(chosen));
+        }
+
+        // Left by a write that was cut off.
+        [Test]
+        public void Old_Temp_File_Does_Not_Stop_A_Write()
+        {
+            Write(BanFile.FileName + ".tmp", "{\"addr");
+
+            BanFile.Load(folder).Ban("1.2.3.4");
+
+            Assert.That(BanFile.Load(folder).IsBanned("1.2.3.4"), Is.True);
+            Assert.That(Directory.GetFiles(folder), Has.Length.EqualTo(1));
+        }
+
         [TestCase("")]
         [TestCase("{}")]
         [TestCase("{\"addresses\": null}")]
@@ -88,7 +131,7 @@ namespace Artmann.Net.Server.Tests
             Assert.That(Lines(BanFile.FileName), Is.EqualTo(new[] { "{", "  \"addresses\": [", "    \"1.2.3.4\"", "  ]", "}" }));
             Assert.That(Lines(AdminFile.FileName), Is.EqualTo(new[]
             {
-                "{", "  \"admins\": [", "    {", "      \"name\": \"Zoë\",", "      \"key\": \"AQID\"", "    }", "  ]", "}",
+                "{", "  \"admins\": [", "    {", "      \"name\": \"Zoë\",", "      \"key\": \"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\"", "    }", "  ]", "}",
             }));
         }
 
@@ -110,10 +153,10 @@ namespace Artmann.Net.Server.Tests
             admins.Add("Bob", First);
             admins.Add("Bob", Second);
 
-            Assert.That(admins.RemoveKey(First), Is.True);
+            Assert.That(admins.RemoveKeys(new[] { First }), Is.True);
 
             Assert.That(AdminFile.Load(folder).Keys.Single(), Is.EqualTo(Second));
-            Assert.That(admins.RemoveKey(First), Is.False);
+            Assert.That(admins.RemoveKeys(new[] { First }), Is.False);
         }
 
         [Test]
@@ -131,6 +174,12 @@ namespace Artmann.Net.Server.Tests
         [TestCase("{ \"admins\": [ null ] }")]
         [TestCase("{ \"admins\": [ { \"name\": \"Sam\", \"key\": \"not base64\" } ] }")]
         [TestCase("{ \"admins\": ")]
+        [TestCase("{ \"admins\": [ { \"name\": \"Sam\" } ] }")]
+        [TestCase("{ \"admins\": [ { \"name\": \"Sam\", \"key\": \"\" } ] }")]
+        [TestCase("{ \"admins\": [ { \"name\": \"Sam\", \"key\": \"AQID\" } ] }")]
+        [TestCase("{ \"admins\": [ { \"key\": \"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\" } ] }")]
+        [TestCase("{ \"admins\": [ { \"name\": \" \", \"key\": \"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\" } ] }")]
+        [TestCase("{ \"admin\": [] }")]
         public void Broken_Admin_File_Is_A_Config_Error(string text)
         {
             Write(AdminFile.FileName, text);

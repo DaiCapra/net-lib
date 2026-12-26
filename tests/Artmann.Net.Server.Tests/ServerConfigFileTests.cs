@@ -103,6 +103,7 @@ namespace Artmann.Net.Server.Tests
         [TestCase("{\"name\": \"\"}", "name")]
         [TestCase("{\"password\": null}", "password")]
         [TestCase("{\"log\": null}", "log must be a section")]
+        [TestCase("{\"log\": {\"level\": 99}}", "log.level is 99")]
         [TestCase("{\"log\": {\"maxFiles\": 0}}", "log.maxFiles")]
         [TestCase("{\"log\": {\"maxFileMegabytes\": 0}}", "log.maxFileMegabytes")]
         [TestCase("{\"world\": {\"start\": -1}}", "world.start")]
@@ -149,6 +150,29 @@ namespace Artmann.Net.Server.Tests
             Assert.That(ServerConfigFile.Load<CounterConfig>(folder).defaulted, Is.Empty);
         }
 
+        // It would stop the next start as unknown.
+        [TestCase("world.start")]
+        [TestCase("Mode")]
+        public void Save_Key_Refuses_A_Key_That_Is_Not_In_The_Config(string key)
+        {
+            var config = ServerConfigFile.Load<CounterConfig>(folder).config;
+
+            Assert.That(() => ServerConfigFile.SaveKey(folder, config, key), Throws.ArgumentException);
+
+            Assert.That(ServerConfigFile.Load<CounterConfig>(folder).defaulted, Is.Empty);
+        }
+
+        [Test]
+        public void Dictionary_Takes_The_Owners_Own_Keys()
+        {
+            Write("{\"prices\": {\"sword\": 5}}");
+
+            var result = ServerConfigFile.Load<ShopConfig>(folder);
+
+            Assert.That(result.config.prices, Is.EqualTo(new Dictionary<string, int> { ["sword"] = 5 }));
+            Assert.That(result.defaulted, Has.None.Contains("prices"));
+        }
+
         private void Write(string text)
         {
             File.WriteAllText(_path, text);
@@ -177,6 +201,11 @@ namespace Artmann.Net.Server.Tests
                 ConfigCheck.Section("world", world);
                 ConfigCheck.Range("world.start", world.start, 0, 100);
             }
+        }
+
+        private class ShopConfig : ServerConfig
+        {
+            public Dictionary<string, int> prices = new() { ["bread"] = 1 };
         }
 
         private class CounterWorld

@@ -233,6 +233,72 @@ namespace Artmann.Net.Tests
             Assert.That(waiting.game.value, Is.EqualTo(70));
         }
 
+        // The frame after a long load, with the host's frames waiting.
+        [Test]
+        public void Long_Client_Frame_With_Host_Frames_Waiting_Is_Not_Silence()
+        {
+            var client = Join();
+            var silences = 0;
+            client.session.HostSilent += () => silences++;
+            host.Update(0f);
+
+            client.session.Update(5f);
+            Assert.That(silences, Is.Zero);
+
+            client.session.Update(5f);
+            Assert.That(silences, Is.EqualTo(1));
+        }
+
+        [Test]
+        public void World_With_A_Held_Update_That_Fails_Is_Not_Loaded()
+        {
+            var client = Connect();
+            FramesUntil(() => client.session.State == NetClientState.Ready);
+            game.value = 5;
+            Frame();
+            client.game.failsUpdates = true;
+            var ends = Ends(client);
+
+            Assert.That(client.session.LoadWorld(), Is.False);
+
+            Assert.That(client.session.State, Is.EqualTo(NetClientState.Disconnected));
+            Assert.That(ends, Is.EqualTo(new[] { "OutOfSync lost" }));
+        }
+
+        [Test]
+        public void Game_That_Fails_On_An_Update_Closes_Only_That_Player()
+        {
+            var bad = Join();
+            var good = Join();
+            var isThrown = false;
+            game.called = callback =>
+            {
+                if (callback == nameof(INetHostGame.WriteUpdate) && !isThrown)
+                {
+                    isThrown = true;
+                    throw new InvalidOperationException("No such player.");
+                }
+            };
+
+            game.value = 5;
+            Frame();
+
+            Assert.That(bad.session.State, Is.EqualTo(NetClientState.Disconnected));
+            Assert.That(good.game.value, Is.EqualTo(5));
+        }
+
+        [Test]
+        public void Player_Is_Gone_Also_When_Player_Left_Throws()
+        {
+            var client = Join();
+            host.PlayerLeft += (_, _) => throw new InvalidOperationException();
+            client.session.Disconnect();
+
+            Assert.Throws<InvalidOperationException>(() => Frame());
+
+            Assert.That(host.Players.Count, Is.EqualTo(1));
+        }
+
         private static List<string> Ends(Client client)
         {
             var ends = new List<string>();

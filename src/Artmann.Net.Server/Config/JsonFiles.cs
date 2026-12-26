@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -45,12 +46,37 @@ namespace Artmann.Net.Server
             return string.IsNullOrWhiteSpace(text) ? null : FromText<T>(text);
         }
 
-        // Next to the old file first, then swapped in: a crash mid-write never leaves half a file.
+        // Next to the old file first, then swapped in: a crash mid-write never leaves half a file. On the disk before
+        // the swap, or a power cut could leave an empty one.
         public static void Write(string path, object value)
         {
+            var bytes = Encoding.UTF8.GetBytes(ToText(value));
             var temp = path + ".tmp";
-            File.WriteAllText(temp, ToText(value));
+            File.Delete(temp);
+            using (var stream = new FileStream(temp, NewFileOptions()))
+            {
+                if (!OperatingSystem.IsWindows() && File.Exists(path))
+                {
+                    File.SetUnixFileMode(temp, File.GetUnixFileMode(path));
+                }
+
+                stream.Write(bytes);
+                stream.Flush(flushToDisk: true);
+            }
+
             File.Move(temp, path, overwrite: true);
+        }
+
+        // The files hold passwords and admin keys: a new one is for the server's user only.
+        private static FileStreamOptions NewFileOptions()
+        {
+            var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write };
+            if (!OperatingSystem.IsWindows())
+            {
+                options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            }
+
+            return options;
         }
 
         // A game's config adds its fields after the ones every server has.

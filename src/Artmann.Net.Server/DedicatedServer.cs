@@ -9,17 +9,24 @@ namespace Artmann.Net.Server
         // Windows ends a closing console a few seconds after asking, saved or not.
         private const int MaxShutdownWaitMs = 4500;
 
+        // The last work can queue more, but not without end.
+        private const int MaxLastPumps = 10;
+
         private readonly IServerGame _game;
         private readonly ServerSetup _setup;
         private readonly ServerLoop _loop;
         private readonly EmptyServerPause _emptyPause;
         private readonly ILogger _logger;
         private readonly ManualResetEventSlim _ended = new();
+
+        // Null when the game gave the loop.
+        private readonly MainThread? _ownMainThread;
         private LiteNetListener? _listener;
 
         public DedicatedServer(IServerGame game, ServerSetup setup, ILogger logger)
             : this(game, setup, new ServerLoop(game, new MainThread(), new ServerClock(), logger), logger)
         {
+            _ownMainThread = _loop.MainThread;
         }
 
         // For a game that needs the clock or the main thread itself, or runs frames without a server.
@@ -48,15 +55,23 @@ namespace Artmann.Net.Server
         {
             Console.Listen();
             using var signals = new ShutdownSignals(this);
-            var isStopped = Run();
-            Console.StopKeys();
-            return isStopped;
+            try
+            {
+                return Run();
+            }
+            finally
+            {
+                Console.StopKeys();
+            }
         }
 
         // True when it stopped as asked, false when a frame broke or the save on stop failed. Throws
         // ServerConfigException when the port can't be had.
         public bool Run()
         {
+            // A game that installed it itself goes on with it.
+            var isInstalledHere = SynchronizationContext.Current != _loop.MainThread;
+            var result = AdminResult.Refused("The server stopped before it could save.");
             try
             {
                 _loop.MainThread.Install();
@@ -69,29 +84,41 @@ namespace Artmann.Net.Server
                 _logger.Log(LogLevel.Info, "Type help for the commands.");
 
                 var isStopped = _loop.Run();
-                var result = isStopped ? SaveForShutdown() : CrashResult();
+                result = isStopped ? SaveForShutdown() : CrashResult();
                 if (isStopped)
                 {
                     // A command that ended during the save (an earlier save's write) has its answer on the
                     // queue, and no frame comes to run it.
-                    _loop.MainThread.Pump();
+                    RunLastWork();
                 }
 
-                Channel.Close(result);
                 return result.ok;
             }
             finally
             {
-                // Only answers if nothing above did: a failure before the loop ran.
-                Channel.Close(AdminResult.Refused("The server stopped before it could save."));
-                StopListening();
-                _ended.Set();
+                try
+                {
+                    // Before the answer to 'stop': whoever sent it can start the next server on the port.
+                    StopListening();
+                }
+                finally
+                {
+                    Channel.Close(result);
+                    if (isInstalledHere)
+                    {
+                        // Nobody runs its queue from here on: an await after this would never go on.
+                        _loop.MainThread.Uninstall();
+                    }
+
+                    _ended.Set();
+                }
             }
         }
 
         public void Dispose()
         {
             Channel.Dispose();
+            _ownMainThread?.Dispose();
             _ended.Dispose();
         }
 
@@ -147,6 +174,22 @@ namespace Artmann.Net.Server
         {
             _game.Session.Stop();
             _listener = null;
+        }
+
+        // The world is saved by now: an error here is only logged, and the rest still runs.
+        private void RunLastWork()
+        {
+            for (var i = 0; i < MaxLastPumps; i++)
+            {
+                try
+                {
+                    _loop.MainThread.Pump();
+                }
+                catch (Exception e)
+                {
+                    _logger.Log(LogLevel.Error, $"Work that ended after the save on stop failed: {e}");
+                }
+            }
         }
 
         // Refused when the save failed: the run then ends as failed.

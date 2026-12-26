@@ -99,6 +99,44 @@ namespace Artmann.Net.Server.Tests
             Assert.That(editor.Text, Is.EqualTo(first));
         }
 
+        [Test]
+        public void Command_In_Upper_Case_Completes_Its_Argument()
+        {
+            Assert.That(Completer().Complete("MODE d").line, Is.EqualTo("MODE Down"));
+        }
+
+        [Test]
+        public void Admin_Without_A_Name_Is_Skipped()
+        {
+            setup.admins.Add(null, new byte[] { 1 });
+            setup.admins.Add("Sam", new byte[] { 2 });
+            var lists = new CompletionLists(game.Session, setup.bans, setup.admins);
+            lists.Refresh();
+            var completer = new CommandCompleter(server.Admin.Commands, lists);
+
+            Assert.That(completer.Hint("demote "), Is.EqualTo("Sam"));
+        }
+
+        [Test]
+        public void Editor_Moves_Over_And_Removes_A_Whole_Emoji()
+        {
+            var editor = new LineEditor(Completer());
+            Type(editor, "a😀b");
+
+            editor.Handle(Key(ConsoleKey.LeftArrow));
+            editor.Handle(Key(ConsoleKey.LeftArrow));
+            Assert.That(editor.Cursor, Is.EqualTo(1));
+            editor.Handle(Key(ConsoleKey.RightArrow));
+            Assert.That(editor.Cursor, Is.EqualTo(3));
+            editor.Handle(Key(ConsoleKey.Backspace));
+            Assert.That(editor.Text, Is.EqualTo("ab"));
+
+            Type(editor, "😀");
+            editor.Handle(Key(ConsoleKey.LeftArrow));
+            editor.Handle(Key(ConsoleKey.Delete));
+            Assert.That(editor.Text, Is.EqualTo("ab"));
+        }
+
         private static void Type(LineEditor editor, string text)
         {
             foreach (var c in text)

@@ -36,6 +36,13 @@ namespace Artmann.Net.Server
             ConfigCheck.Range("maxPlayers", maxPlayers, 1, PlayerLimit);
             ConfigCheck.Range("maxWorldUploads", maxWorldUploads, 1, 3);
             ConfigCheck.Section("log", log);
+
+            // A number is read as a level too, also one that is none.
+            if (!Enum.IsDefined(log.level))
+            {
+                throw ConfigCheck.Wrong($"log.level is {log.level}, it must be one of {string.Join(", ", Enum.GetNames<ServerLogLevel>())}.");
+            }
+
             ConfigCheck.Range("log.maxFiles", log.maxFiles, 1, 100);
             ConfigCheck.Range("log.maxFileMegabytes", log.maxFileMegabytes, 1, 1000);
         }

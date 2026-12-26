@@ -47,10 +47,14 @@ namespace Artmann.Net
         // snapshotProgressSeconds.
         public float snapshotIdleTimeoutSeconds = 45f;
 
+        // Host: a download that falls more than snapshotIdleTimeoutSeconds behind this rate is closed, so a
+        // client that takes a few bytes at a time can't keep an upload slot. 0 takes any rate.
+        public int minSnapshotBytesPerSecond = 32 * 1024;
+
         // Client: how often it tells the host how much of the world is in.
         public float snapshotProgressSeconds = 1f;
 
-        // Client: a larger world is refused.
+        // Client: a larger world is refused. Host: the links let this much, and some more, wait to be sent.
         public int maxSnapshotBytes = PartAssembly.MaxBytes;
 
         // Client: a joined host quiet for this long counts as silent (HostSilent). Longer than the host's

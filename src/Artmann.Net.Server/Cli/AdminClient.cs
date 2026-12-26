@@ -1,4 +1,6 @@
 using System.IO.Pipes;
+using System.Net.Sockets;
+using System.Text.Json;
 
 namespace Artmann.Net.Server
 {
@@ -16,46 +18,68 @@ namespace Artmann.Net.Server
 
         public static int Send(string id, string dataFolder, AdminRequest request, out AdminResult result)
         {
-            using var pipe = Connect(id, dataFolder, ConnectTimeoutMs);
-            if (pipe == null)
+            try
             {
-                result = AdminResult.Refused($"No server is running on {Path.GetFullPath(dataFolder)}.");
-                return NotRunning;
+                using var pipe = Connect(id, dataFolder, ConnectTimeoutMs, out var error);
+                if (pipe == null)
+                {
+                    var folder = AdminAddress.FullPathOf(dataFolder);
+                    var isDenied = error is UnauthorizedAccessException or SocketException { SocketErrorCode: SocketError.AccessDenied };
+                    result = AdminResult.Refused(isDenied
+                        ? $"The server on {folder} belongs to another user, or only one of the two runs as administrator. Use the server's own user."
+                        : $"No server is running on {folder}.");
+                    return isDenied ? Refused : NotRunning;
+                }
+
+                result = Ask(pipe, request) ?? AdminResult.Refused("The server did not answer.");
+            }
+            catch (ServerConfigException e)
+            {
+                result = AdminResult.Refused(e.Message);
+            }
+            catch (Exception e) when (e is IOException or JsonException)
+            {
+                // It went down in the middle.
+                result = AdminResult.Refused($"The server did not answer: {e.Message}");
             }
 
+            return result.ok ? Done : Refused;
+        }
+
+        // Also true for a server of another user, which only turns this one away.
+        public static bool IsRunning(string id, string dataFolder)
+        {
+            using var pipe = Connect(id, dataFolder, 0, out var error);
+            return pipe != null || error is UnauthorizedAccessException;
+        }
+
+        // Null when no answer came.
+        private static AdminResult? Ask(NamedPipeClientStream pipe, AdminRequest request)
+        {
             // Both leave the pipe open; it closes last.
             using var writer = new StreamWriter(pipe, leaveOpen: true) { AutoFlush = true };
             using var reader = new StreamReader(pipe, leaveOpen: true);
             writer.WriteLine(JsonFiles.ToLine(request));
 
             var read = reader.ReadLineAsync();
-            if (!read.Wait(AnswerTimeoutMs) || read.Result == null)
-            {
-                result = AdminResult.Refused("The server did not answer.");
-                return Refused;
-            }
-
-            result = JsonFiles.FromText<AdminResult>(read.Result);
-            return result.ok ? Done : Refused;
+            var isRead = Task.WaitAny([read], AnswerTimeoutMs) == 0;
+            var line = isRead ? read.GetAwaiter().GetResult() : null;
+            return line == null ? null : JsonFiles.FromText<AdminResult>(line);
         }
 
-        public static bool IsRunning(string id, string dataFolder)
+        // Null when no server answers; the error tells why.
+        private static NamedPipeClientStream? Connect(string id, string dataFolder, int timeoutMs, out Exception? error)
         {
-            using var pipe = Connect(id, dataFolder, 0);
-            return pipe != null;
-        }
-
-        // Null when no server answers.
-        private static NamedPipeClientStream? Connect(string id, string dataFolder, int timeoutMs)
-        {
+            error = null;
             var pipe = new NamedPipeClientStream(".", AdminAddress.For(id, dataFolder), PipeDirection.InOut, PipeOptions.CurrentUserOnly);
             try
             {
                 pipe.Connect(timeoutMs);
                 return pipe;
             }
-            catch (Exception e) when (e is TimeoutException or IOException or UnauthorizedAccessException)
+            catch (Exception e) when (e is TimeoutException or IOException or UnauthorizedAccessException or SocketException)
             {
+                error = e;
                 pipe.Dispose();
                 return null;
             }

@@ -13,6 +13,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Artmann.Net.Replication.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\Artmann.Net.Abstractions\Artmann.Net.Abstractions.csproj" />
   </ItemGroup>
 

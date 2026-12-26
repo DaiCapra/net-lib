@@ -59,19 +59,21 @@ namespace Artmann.Net.Server
                 case ConsoleKey.Backspace:
                     if (Cursor > 0)
                     {
-                        _text.Remove(--Cursor, 1);
+                        var end = Cursor;
+                        Cursor = TextColumns.Before(Text, end);
+                        _text.Remove(Cursor, end - Cursor);
                     }
 
                     break;
                 case ConsoleKey.Delete:
                     if (Cursor < _text.Length)
                     {
-                        _text.Remove(Cursor, 1);
+                        _text.Remove(Cursor, TextColumns.After(Text, Cursor) - Cursor);
                     }
 
                     break;
                 case ConsoleKey.LeftArrow:
-                    Cursor = Math.Max(0, Cursor - 1);
+                    Cursor = TextColumns.Before(Text, Cursor);
                     break;
                 case ConsoleKey.RightArrow:
                     MoveRight();
@@ -148,7 +150,7 @@ namespace Artmann.Net.Server
         {
             if (Cursor < _text.Length)
             {
-                Cursor++;
+                Cursor = TextColumns.After(Text, Cursor);
                 return;
             }
 

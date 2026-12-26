@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization.Metadata;
 
 namespace Artmann.Net.Server
 {
@@ -37,7 +38,7 @@ namespace Artmann.Net.Server
             var result = new ServerConfigResult<T>();
             var text = File.ReadAllText(path);
             Parse(text);
-            CheckKeys(text, ToJson(new T()), result.defaulted);
+            CheckKeys(text, ToJson(new T()), typeof(T), result.defaulted);
             result.config = Read<T>(text);
             result.config.Check();
             return result;
@@ -49,9 +50,17 @@ namespace Artmann.Net.Server
         }
 
         // Changes only that key in the file as it is now, so hand edits made while the
-        // server runs stay. The file is written whole from the config when it is gone.
+        // server runs stay (their comments don't). The file is written whole from the config when it is gone. A
+        // section is saved whole, by its own key.
         public static void SaveKey(string folder, ServerConfig config, string key)
         {
+            // Any other key would be written too, and stop the next start as unknown.
+            var values = ToJson(config);
+            if (values.All(property => property.Key != key))
+            {
+                throw new ArgumentException($"{FileName} has no key '{key}' at its top.", nameof(key));
+            }
+
             var path = Path.Combine(folder, FileName);
             if (!File.Exists(path))
             {
@@ -60,7 +69,7 @@ namespace Artmann.Net.Server
             }
 
             var file = Parse(File.ReadAllText(path));
-            file[key] = ToJson(config)[key]?.DeepClone();
+            file[key] = values[key]?.DeepClone();
             JsonFiles.Write(path, file);
         }
 
@@ -95,17 +104,19 @@ namespace Artmann.Net.Server
         }
 
         // Unknown keys stop the start; missing ones are listed and take their default.
-        private static void CheckKeys(string text, JsonObject known, List<string> defaulted)
+        private static void CheckKeys(string text, JsonObject known, Type type, List<string> defaulted)
         {
             var bytes = Encoding.UTF8.GetBytes(text);
             var reader = new Utf8JsonReader(bytes, ReaderOptions);
             reader.Read();
-            CheckKeys(ref reader, bytes, known, "", defaulted);
+            CheckKeys(ref reader, bytes, known, type, "", defaulted);
         }
 
         // The reader is at the section's start, and at its end afterwards.
-        private static void CheckKeys(ref Utf8JsonReader reader, byte[] bytes, JsonObject known, string section, List<string> defaulted)
+        private static void CheckKeys(ref Utf8JsonReader reader, byte[] bytes, JsonObject known, Type type, string section, List<string> defaulted)
         {
+            var properties = JsonFiles.Options.GetTypeInfo(type).Properties;
+
             // Upper and lower case count, unlike in the object's own lookup.
             var names = known.Select(property => property.Key).ToList();
             var found = new HashSet<string>();
@@ -120,9 +131,13 @@ namespace Artmann.Net.Server
 
                 found.Add(key);
                 reader.Read();
-                if (known[key] is JsonObject knownSection && reader.TokenType == JsonTokenType.StartObject)
+                var keyType = properties.First(property => property.Name == key).PropertyType;
+
+                // A dictionary's keys are the owner's own.
+                var isSection = JsonFiles.Options.GetTypeInfo(keyType).Kind == JsonTypeInfoKind.Object;
+                if (isSection && known[key] is JsonObject knownSection && reader.TokenType == JsonTokenType.StartObject)
                 {
-                    CheckKeys(ref reader, bytes, knownSection, $"{section}{key}.", defaulted);
+                    CheckKeys(ref reader, bytes, knownSection, keyType, $"{section}{key}.", defaulted);
                 }
                 else
                 {

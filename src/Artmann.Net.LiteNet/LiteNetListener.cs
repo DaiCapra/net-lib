@@ -76,6 +76,10 @@ namespace Artmann.Net.LiteNet
         public void Poll()
         {
             manager.PollEvents();
+            foreach (var link in _links.Values)
+            {
+                link.CheckQueue();
+            }
         }
 
         public bool TryAccept([NotNullWhen(true)] out ITransport? link)
@@ -87,6 +91,11 @@ namespace Artmann.Net.LiteNet
         {
             manager.Stop();
             _accepted.Clear();
+            foreach (var link in _links.Values)
+            {
+                link.MarkDisconnected(NetDisconnectReason.Unknown);
+            }
+
             _links.Clear();
         }
 
@@ -97,7 +106,7 @@ namespace Artmann.Net.LiteNet
 
         protected override void OnPeerConnected(NetPeer peer)
         {
-            var link = new LiteNetPeerTransport(peer, _limits.maxClientMessageBytes);
+            var link = new LiteNetPeerTransport(peer, _limits.maxClientMessageBytes, _limits.maxSnapshotBytes);
             _links[peer.Id] = link;
             _accepted.Enqueue(link);
         }

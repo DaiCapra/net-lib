@@ -84,6 +84,85 @@ namespace Artmann.Net.Server.Tests
             Assert.That(_setup, Is.Null);
         }
 
+        [Test]
+        public void Config_Check_Reads_Every_File_Before_The_First_Run()
+        {
+            Directory.CreateDirectory(DataFolder);
+            File.WriteAllText(Path.Combine(DataFolder, BanFile.FileName), "{");
+
+            Assert.That(Invoke("config", "check"), Is.EqualTo(Failed));
+        }
+
+        // The second one asks while the first still loads its world, so before that one listens for the CLI.
+        [Test]
+        public void Second_Server_On_The_Folder_Is_Refused()
+        {
+            var second = -1;
+            var runs = 0;
+            _program.run = (_, _) =>
+            {
+                runs++;
+                second = Invoke("run");
+                return true;
+            };
+
+            Assert.That(Invoke("run"), Is.EqualTo(Stopped));
+            Assert.That(second, Is.EqualTo(Failed));
+            Assert.That(runs, Is.EqualTo(1));
+
+            _program.run = (_, _) => true;
+            Assert.That(Invoke("run"), Is.EqualTo(Stopped), "the folder is still locked");
+        }
+
+        [Test]
+        public void Server_Started_As_The_Last_One_Ends_Waits_For_It()
+        {
+            Directory.CreateDirectory(DataFolder);
+            var last = DataFolderLock.Take(DataFolder);
+            var end = Task.Run(() =>
+            {
+                Thread.Sleep(300);
+                last.Dispose();
+            });
+
+            Assert.That(Invoke("run"), Is.EqualTo(Stopped));
+            end.Wait();
+        }
+
+        // A shell's Tab puts a slash after a folder.
+        [Test]
+        public void Slash_After_The_Folder_Is_The_Same_Folder()
+        {
+            var slashed = DataFolder + Path.DirectorySeparatorChar;
+
+            Assert.That(AdminAddress.For("counter", slashed), Is.EqualTo(AdminAddress.For("counter", DataFolder)));
+            Assert.That(_program.CommandLine().Parse(new[] { "--data", slashed }).Invoke(), Is.EqualTo(Stopped));
+            Assert.That(_setup.folder, Is.EqualTo(DataFolder));
+        }
+
+        [Test]
+        [Platform(Exclude = "Win")]
+        public void Too_Long_A_Folder_Is_Told()
+        {
+            var folder = Path.Combine(DataFolder, new string('a', 100));
+
+            Assert.That(() => AdminAddress.For("counter", folder), Throws.InstanceOf<ServerConfigException>().With.Message.Contains("too long"));
+            Assert.That(AdminClient.Send("counter", folder, new AdminRequest { command = "status" }, out var result), Is.EqualTo(AdminClient.Refused));
+            Assert.That(result.message, Does.Contain("too long"));
+        }
+
+        // Parsed as ServerProgram's comment says.
+        [Test]
+        public void Argument_That_Starts_With_An_At_Sign_Is_Kept()
+        {
+            var parsing = new ParserConfiguration { ResponseFileTokenReplacer = null };
+
+            var result = _program.CommandLine().Parse(new[] { "kick", "@Sam", "--data", DataFolder }, parsing);
+
+            Assert.That(result.Errors, Is.Empty);
+            Assert.That(result.GetValue<string>("player"), Is.EqualTo("@Sam"));
+        }
+
         [TestCase("status")]
         [TestCase("kick", "Sam")]
         [TestCase("mode", "Up")]

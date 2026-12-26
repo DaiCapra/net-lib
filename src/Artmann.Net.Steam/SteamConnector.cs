@@ -10,7 +10,7 @@ namespace Artmann.Net.Steam
     {
         private readonly SteamMessageReader _reader = new();
         private readonly List<byte[]> _waiting = new();
-        private readonly int _maxMessageBytes;
+        private readonly NetLimits _limits;
         private HSteamNetConnection _connection;
         private SteamLink? _link;
         private bool _connected;
@@ -22,7 +22,7 @@ namespace Artmann.Net.Steam
         // limits: null takes the defaults.
         public SteamConnector(NetLimits? limits = null)
         {
-            _maxMessageBytes = (limits ?? new NetLimits()).maxHostMessageBytes;
+            _limits = limits ?? new NetLimits();
         }
 
         public bool IsConnected => _link is { IsConnected: true };
@@ -36,19 +36,27 @@ namespace Artmann.Net.Steam
 
         public int RoundTripMs => _link?.RoundTripMs ?? 0;
 
-        // False when Steam would not start the connection; the link then stays closed.
+        // False when Steam would not start the connection, or is not running; the link then stays closed.
         public bool Connect(ulong hostSteamId)
         {
-            var identity = new SteamNetworkingIdentity();
-            identity.SetSteamID64(hostSteamId);
-            var options = SteamLink.Options();
-            _connection = SteamNetworkingSockets.ConnectP2P(ref identity, SteamListener.VirtualPort, options.Length, options);
+            try
+            {
+                var identity = new SteamNetworkingIdentity();
+                identity.SetSteamID64(hostSteamId);
+                var options = SteamLink.Options(_limits);
+                _connection = SteamNetworkingSockets.ConnectP2P(ref identity, SteamListener.VirtualPort, options.Length, options);
+            }
+            catch (Exception exception) when (SteamLink.IsNoSteam(exception))
+            {
+                return false;
+            }
+
             if (_connection.m_HSteamNetConnection == 0)
             {
                 return false;
             }
 
-            _link = new SteamLink(_connection, hostSteamId, _maxMessageBytes);
+            _link = new SteamLink(_connection, hostSteamId, _limits.maxHostMessageBytes, _limits.maxSnapshotBytes);
             return true;
         }
 
@@ -134,8 +142,11 @@ namespace Artmann.Net.Steam
             _waiting.Clear();
         }
 
+        // Read once more: the last messages can arrive with the close, after this frame's read, and closing
+        // throws away what is unread.
         private void End(SteamLink link)
         {
+            _reader.ReadAll(_connection, link);
             link.MarkDisconnected();
             SteamNetworkingSockets.CloseConnection(_connection, 0, null, false);
         }

@@ -42,7 +42,7 @@ namespace Artmann.Net.Server
 
         public AdminCommand? Find(string name)
         {
-            return all.Find(command => command.name == name);
+            return all.Find(command => string.Equals(command.name, name, StringComparison.OrdinalIgnoreCase));
         }
     }
 }
