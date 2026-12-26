@@ -8,12 +8,13 @@ namespace Artmann.Net.LiteNet
     public class LiteNetPeerTransport : ITransport, IFrameSender
     {
         private readonly NetPeer _peer;
-        private readonly ChannelStripes _stripes = new(NetProtocol.MaxClientMessageBytes);
+        private readonly ChannelStripes _stripes;
         private bool _disconnected;
 
-        public LiteNetPeerTransport(NetPeer peer)
+        public LiteNetPeerTransport(NetPeer peer, int maxMessageBytes)
         {
             _peer = peer;
+            _stripes = new ChannelStripes(maxMessageBytes);
         }
 
         public bool IsConnected => !_disconnected;

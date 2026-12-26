@@ -1,0 +1,251 @@
+namespace Artmann.Net.Replication.Tests
+{
+    public class ComparedTableTests
+    {
+        private const int Sweep = 4;
+
+        [Test]
+        public void Only_The_Changed_Part_Is_Sent_And_A_Gone_One_Removed()
+        {
+            var host = new SmallGame();
+            var client = new SmallGame();
+            host.things.Set(1, "a", "0");
+            host.things.Set(1, "b", "0");
+            host.things.Set(1, "c", "0");
+            host.Join(0, client);
+            host.things.Set(1, "b", "1");
+            host.things.rows[1].Remove("a");
+
+            host.Round(client);
+
+            Assert.That(client.things.calls, Is.EqualTo(new[] { "changed 1 b -a" }));
+            Assert.That(client.Dump(), Is.EqualTo(host.Dump()));
+        }
+
+        [Test]
+        public void Gone_Part_That_Comes_Back_The_Same_Is_Sent_Again()
+        {
+            var host = new SmallGame();
+            var client = new SmallGame();
+            host.things.Set(1, "a", "0");
+            host.things.Set(1, "b", "0");
+            host.Join(0, client);
+            host.things.rows[1].Remove("a");
+            host.Round(client);
+            host.things.Set(1, "a", "0");
+
+            host.Round(client);
+
+            Assert.That(client.things.calls, Is.EqualTo(new[] { "changed 1 -a", "changed 1 a" }));
+        }
+
+        [Test]
+        public void New_Row_Without_Parts_Is_Sent()
+        {
+            var host = new SmallGame();
+            var client = new SmallGame();
+            host.Join(0, client);
+            host.things.rows[1] = new();
+
+            host.Round(client);
+
+            Assert.That(client.things.calls, Is.EqualTo(new[] { "added 1" }));
+        }
+
+        [Test]
+        public void Changes_For_A_Row_The_Client_Lacks_Are_Logged()
+        {
+            var host = new SmallGame();
+            var client = new SmallGame();
+            host.things.Set(1, "a", "0");
+            host.Join(0, client);
+            client.things.rows.Clear();
+            host.things.Set(1, "a", "1");
+            host.replicator.Scan();
+
+            Assert.That(client.replicator.Apply(host.replicator.Write(0)), Is.False);
+            Assert.That(client.log.errors.Single(), Does.StartWith("Row 1 of 'things'"));
+        }
+
+        // The write sends a state no scan saw. When it is undone before the next scan, the row looks
+        // unchanged, but the client has the other state.
+        [Test]
+        public void Change_Sent_Between_Scans_And_Undone_Is_Corrected()
+        {
+            var host = Host(sweep: 0, rows: 1, out var client);
+            host.items[1] = "x";
+            host.itemTable.Touch(1);
+            host.replicator.Scan();
+            host.items[1] = "y";
+            host.Send(0, client);
+            host.items[1] = "x";
+
+            host.Round(client);
+
+            Assert.That(client.items[1], Is.EqualTo("x"));
+        }
+
+        [Test]
+        public void Without_A_Sweep_Only_Touched_Rows_Are_Compared()
+        {
+            var host = Host(sweep: 0, rows: 10, out var client);
+            host.items[3] = "x";
+            host.items[4] = "y";
+            host.itemTable.Touch(3);
+            host.itemTable.Touch(3);
+
+            host.Round(client);
+
+            Assert.That(host.itemTable.LastScanRows, Is.EqualTo(1));
+            Assert.That(client.items[3], Is.EqualTo("x"));
+            Assert.That(client.items[4], Is.EqualTo("0"));
+            host.Round(client);
+            Assert.That(host.itemTable.LastScanRows, Is.Zero);
+        }
+
+        [Test]
+        public void Touch_Finds_A_New_And_A_Gone_Row()
+        {
+            var host = Host(sweep: 0, rows: 10, out var client);
+            host.items.Remove(3);
+            host.items[20] = "new";
+            host.itemTable.Touch(3);
+            host.itemTable.Touch(20);
+
+            host.Round(client);
+
+            Assert.That(client.Dump(), Is.EqualTo(host.Dump()));
+        }
+
+        [Test]
+        public void New_Row_Is_Found_By_The_Count_Without_A_Touch()
+        {
+            var host = Host(sweep: 0, rows: 10, out var client);
+            host.items[20] = "new";
+            host.Round(client);
+            Assert.That(host.itemTable.LastScanRows, Is.EqualTo(1));
+            host.items.Remove(5);
+
+            host.Round(client);
+
+            Assert.That(client.Dump(), Is.EqualTo(host.Dump()));
+        }
+
+        [Test]
+        public void Signal_Compares_Every_Row_Once()
+        {
+            var host = Host(sweep: 0, rows: 10, out var client);
+            host.items[3] = "x";
+            host.itemTable.Signal();
+
+            host.Round(client);
+
+            Assert.That(host.itemTable.LastScanRows, Is.EqualTo(10));
+            Assert.That(client.items[3], Is.EqualTo("x"));
+            host.Round(client);
+            Assert.That(host.itemTable.LastScanRows, Is.Zero);
+        }
+
+        [Test]
+        public void Scan_Of_All_Finds_Another_World()
+        {
+            var host = Host(sweep: 0, rows: 10, out var client);
+            host.items = new Dictionary<ulong, string>();
+            for (var id = 5UL; id < 15; id++)
+            {
+                host.items[id] = "other";
+            }
+
+            host.replicator.Scan(all: true);
+            host.Send(0, client);
+
+            Assert.That(client.Dump(), Is.EqualTo(host.Dump()));
+        }
+
+        [Test]
+        public void Sweep_Compares_A_Slice_Each_Scan_And_Every_Row_In_Turn()
+        {
+            var host = Host(Sweep, rows: 40, out var client);
+            for (var id = 1UL; id <= 40; id++)
+            {
+                host.items[id] = "x";
+            }
+
+            for (var i = 1; i <= Sweep; i++)
+            {
+                host.Round(client);
+                Assert.That(host.itemTable.LastScanRows, Is.EqualTo(10));
+                Assert.That(client.items.Values.Count(item => item == "x"), Is.EqualTo(i * 10));
+            }
+        }
+
+        [Test]
+        public void Sweep_Finds_A_Row_Swapped_For_Another()
+        {
+            var host = Host(Sweep, rows: 10, out var client);
+            host.items.Remove(5);
+            host.items[20] = "new";
+
+            for (var i = 0; i < Sweep; i++)
+            {
+                host.Round(client);
+            }
+
+            Assert.That(client.Dump(), Is.EqualTo(host.Dump()));
+        }
+
+        [Test]
+        public void Found_Row_Can_Touch_Others()
+        {
+            var host = Host(sweep: 0, rows: 10, out var client);
+            host.itemTable.Found = (id, item) => host.itemTable.Touch(3);
+            host.items[3] = "beside 20";
+            host.items[20] = "new";
+            host.itemTable.Touch(20);
+
+            host.Round(client);
+
+            Assert.That(client.Dump(), Is.EqualTo(host.Dump()));
+        }
+
+        [Test]
+        public void Item_With_A_Hash_Is_Written_Only_To_Be_Sent()
+        {
+            var writes = 0;
+            var items = new Dictionary<ulong, string> { [1] = "a", [2] = "b" };
+            var copy = new Dictionary<ulong, string>(items);
+            var host = new Replicator();
+            var client = new Replicator();
+            host.AddMap("items", () => items, (item, into) =>
+            {
+                writes++;
+                Codec.Write(item, into);
+            }, Codec.Read, hash: item => (ulong)item[0]);
+            client.AddMap("items", () => copy, Codec.Write, Codec.Read);
+            client.Start(host.Join(0));
+            host.Scan();
+            Assert.That(writes, Is.Zero);
+            items[1] = "c";
+            items[2] = "b, not in the hash";
+
+            host.Scan();
+            client.Apply(host.Write(0));
+
+            Assert.That(writes, Is.EqualTo(1));
+            Assert.That(copy, Is.EqualTo(new Dictionary<ulong, string> { [1] = "c", [2] = "b" }));
+        }
+
+        private static SmallGame Host(int sweep, int rows, out SmallGame client)
+        {
+            var host = new SmallGame(itemSweep: sweep);
+            for (var id = 1UL; id <= (ulong)rows; id++)
+            {
+                host.items[id] = "0";
+            }
+
+            client = new SmallGame();
+            host.Join(0, client);
+            return host;
+        }
+    }
+}

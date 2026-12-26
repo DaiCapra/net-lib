@@ -1,0 +1,29 @@
+namespace Artmann.Net.Replication
+{
+    // What a ComparedTable last saw of one row.
+    internal class RowStamp
+    {
+        public ulong version;
+
+        // The row was sent with other content than the last scan saw, so the next one counts every
+        // part as changed. Else a part that goes back to what the scan saw would never be sent again.
+        public bool stale;
+
+        // Most rows have one part.
+        public PartStamp[] parts = new PartStamp[1];
+        public int count;
+    }
+
+    internal struct PartStamp
+    {
+        public string name;
+        public ulong hash;
+
+        // 0: no scan has seen it yet.
+        public ulong version;
+
+        // Kept after the part is gone, for the readers that had it.
+        public bool gone;
+        public bool seen;
+    }
+}

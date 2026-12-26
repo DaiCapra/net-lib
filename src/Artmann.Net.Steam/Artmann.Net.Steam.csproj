@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Artmann.Net\Artmann.Net.csproj" />
+  </ItemGroup>
+
+  <!-- Steamworks.NET 2025.165.0, the release's standalone Windows x64 build, since NuGet stops at 2024.8.0.
+       The native steam_api64.dll goes to the output and the publish of every project that references this one. -->
+  <ItemGroup>
+    <Reference Include="Steamworks.NET">
+      <HintPath>..\..\lib\Steamworks.NET\Steamworks.NET.dll</HintPath>
+    </Reference>
+    <None Include="..\..\lib\Steamworks.NET\steam_api64.dll" Link="steam_api64.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

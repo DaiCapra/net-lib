@@ -11,21 +11,23 @@ namespace Artmann.Net.LiteNet
     public class LiteNetConnector : LiteNetEvents, ITransport, INetStats, IFrameSender
     {
         private readonly NetManager _manager;
-        private readonly ChannelStripes _stripes = new(NetProtocol.MaxHostMessageBytes);
+        private readonly ChannelStripes _stripes;
         private readonly List<byte[]> _waiting = new();
         private NetPeer _peer;
         private bool _connected;
         private bool _closed;
         private readonly string _key;
 
-        // The key must be the listener's.
-        public LiteNetConnector(string key)
+        // The key must be the listener's. limits: null keeps the defaults.
+        public LiteNetConnector(string key, NetLimits limits = null)
         {
+            limits ??= new NetLimits();
             _key = key;
+            _stripes = new ChannelStripes(limits.maxHostMessageBytes);
             _manager = new NetManager(this)
             {
                 EnableStatistics = true,
-                DisconnectTimeout = NetProtocol.DisconnectTimeoutMs,
+                DisconnectTimeout = limits.disconnectTimeoutMs,
                 ChannelsCount = ChannelStripes.Channels,
             };
         }

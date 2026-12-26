@@ -42,10 +42,11 @@ namespace Artmann.Net
     public class ClientSession
     {
         // The host sends every send interval, even with nothing changed, so a gap this long
-        // means it stalled or the link dropped.
+        // means it stalled or the link dropped. The default of NetLimits.hostSilentAfter.
         public const float HostSilentAfter = 1.5f;
 
         private readonly INetClientGame _game;
+        private readonly ILogger _logger;
         private readonly NetFrames _frames = new();
         private readonly List<NetPlayer> _players = new();
 
@@ -54,7 +55,8 @@ namespace Artmann.Net
 
         // Frames that arrive once the snapshot is in, handled after LoadWorld.
         private readonly List<byte[]> _held = new();
-        private readonly PartAssembly _joinParts = new();
+        private readonly NetLimits _limits;
+        private readonly PartAssembly _joinParts;
         private readonly PasswordProof _passwordProof = new();
         private float _elapsed;
         private float _lastSnapshotProgressAt;
@@ -68,9 +70,13 @@ namespace Artmann.Net
         private byte[] _adminLoginKey;
         private AdminLogin _sentLogin;
 
-        public ClientSession(INetClientGame game)
+        // logger: null logs nothing. limits: null keeps the defaults.
+        public ClientSession(INetClientGame game, ILogger logger = null, NetLimits limits = null)
         {
             _game = game;
+            _logger = logger;
+            _limits = limits ?? new NetLimits();
+            _joinParts = new PartAssembly(_limits.maxSnapshotBytes);
         }
 
         // The host said who is in the session (Players).
@@ -97,7 +103,6 @@ namespace Artmann.Net
 
         // An update of this many bytes came off the link. It reaches the game now, or after LoadWorld.
         public event Action<int> UpdateReceived;
-        public event Action<NetLogLevel, string> Logged;
 
         public NetClientState State { get; private set; }
         public NetRefusal Refusal { get; private set; }
@@ -293,7 +298,7 @@ namespace Artmann.Net
             }
             catch (Exception e)
             {
-                Log(NetLogLevel.Error, $"Host sent a frame that could not be handled: {e}");
+                Log(LogLevel.Error, $"Host sent a frame that could not be handled: {e}");
                 if (_link != null)
                 {
                     End(NetClientState.Disconnected);
@@ -418,12 +423,12 @@ namespace Artmann.Net
 
             if (!_joinParts.Add(part))
             {
-                Log(NetLogLevel.Error, "Host sent an invalid snapshot part");
+                Log(LogLevel.Error, "Host sent an invalid snapshot part");
                 End(NetClientState.Disconnected);
                 return;
             }
 
-            if (_joinParts.IsComplete || _elapsed - _lastSnapshotProgressAt >= 1f)
+            if (_joinParts.IsComplete || _elapsed - _lastSnapshotProgressAt >= _limits.snapshotProgressSeconds)
             {
                 _link.Send(_frames.EncodePlain(NetMessageKind.SnapshotProgress, _joinParts.Received));
                 _lastSnapshotProgressAt = _elapsed;
@@ -444,7 +449,7 @@ namespace Artmann.Net
             }
             catch (Exception e)
             {
-                Log(NetLogLevel.Error, $"Join snapshot could not be read: {e}");
+                Log(LogLevel.Error, $"Join snapshot could not be read: {e}");
                 return false;
             }
         }
@@ -495,7 +500,7 @@ namespace Artmann.Net
         private void WatchForSilence(float deltaSeconds)
         {
             _sinceHostFrame += deltaSeconds;
-            if (!IsHostSilent && _sinceHostFrame >= HostSilentAfter)
+            if (!IsHostSilent && _sinceHostFrame >= _limits.hostSilentAfter)
             {
                 IsHostSilent = true;
                 HostSilent?.Invoke();
@@ -527,9 +532,9 @@ namespace Artmann.Net
             Disconnected?.Invoke(Refusal, reason, lost);
         }
 
-        private void Log(NetLogLevel level, string message)
+        private void Log(LogLevel level, string message)
         {
-            Logged?.Invoke(level, message);
+            _logger?.Log(level, message);
         }
 
         // Which admin login is waiting for the host's answer.

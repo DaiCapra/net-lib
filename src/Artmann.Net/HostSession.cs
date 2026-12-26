@@ -21,13 +21,8 @@ namespace Artmann.Net
 
         // Addresses refused at hello. Null bans nobody.
         public INetBans bans;
-    }
 
-    public enum NetLogLevel
-    {
-        Info,
-        Warn,
-        Error,
+        public NetLimits limits = new();
     }
 
     // The host's side of a session, with no game in it: the world, its updates and what players ask for pass
@@ -42,34 +37,14 @@ namespace Artmann.Net
         public const float SendIntervalSeconds = 0.05f;
         public const int SendsPerSecond = 20;
 
-        private const int SnapshotPartBytes = 64 * 1024;
-        private const float SnapshotQueueNoticeSeconds = 5f;
-        private const float SnapshotIdleTimeoutSeconds = 45f;
         private static readonly byte[] SnapshotQueuedFrame = { (byte)NetMessageKind.SnapshotQueued };
         private static readonly byte[] IdleFrame = { (byte)NetMessageKind.Idle };
-
-        // A refused client gets this long to read why before the host closes the link.
-        // Closing at once can drop the reason on a real network.
-        private const float RefusedGraceSeconds = 2f;
-
-        // A peer that has not joined in this long is closed.
-        private const float HelloDeadlineSeconds = 10f;
-
-        // More peers waiting to join than this, and new links are closed at accept.
-        private const int MaxPendingPeers = 8;
-
-        // One address can't take every waiting slot and keep the others out.
-        private const int MaxPendingPerAddress = 3;
-
-        // After a wrong password, the address is refused without a password check for this long.
-        private const float WrongPasswordCooldownSeconds = 3f;
-
-        private const int MaxNameLength = 24;
 
         // Seconds between updates. 0 sends every frame.
         public float sendInterval = SendIntervalSeconds;
 
         private readonly INetHostGame _game;
+        private readonly ILogger _logger;
         private readonly NetFrames _frames = new();
         private readonly List<Peer> _peers = new();
         private readonly List<NetPlayer> _players = new();
@@ -84,6 +59,7 @@ namespace Artmann.Net
         private byte[] _adminKey;
         private INetListener _listener;
         private NetHostSettings _settings;
+        private NetLimits _limits;
         private NetPlayer _hostPlayer;
         private int _nextPlayerId = 1;
         private float _sendTimer;
@@ -99,9 +75,11 @@ namespace Artmann.Net
         private Func<byte[]> _writeLobby;
         private byte[] _lobbyState;
 
-        public HostSession(INetHostGame game)
+        // logger: null logs nothing.
+        public HostSession(INetHostGame game, ILogger logger = null)
         {
             _game = game;
+            _logger = logger;
         }
 
         // A player was accepted into the lobby or the running game.
@@ -118,8 +96,6 @@ namespace Artmann.Net
 
         // A reply went on the link: the player's id and the request.
         public event Action<int, uint> ReplySent;
-
-        public event Action<NetLogLevel, string> Logged;
 
         public bool IsListening => _listener != null;
 
@@ -165,6 +141,7 @@ namespace Artmann.Net
             Stop();
             _listener = listener;
             _settings = settings;
+            _limits = settings.limits;
             _hostPlayer = new NetPlayer { id = 0, name = settings.hostName, color = settings.hostColor, isHost = true };
             _nextPlayerId = 1;
             _sendTimer = 0f;
@@ -368,14 +345,14 @@ namespace Artmann.Net
 
         private void AddPeer(ITransport link)
         {
-            var hasRoom = CountPending(null) < MaxPendingPeers && CountPending(link.Address) < MaxPendingPerAddress;
+            var hasRoom = CountPending(null) < _limits.maxPendingPeers && CountPending(link.Address) < _limits.maxPendingPerAddress;
             if (!hasRoom)
             {
                 link.Close();
                 return;
             }
 
-            var peer = new Peer { link = link, nonce = _passwordProof.NewRandom() };
+            var peer = new Peer { link = link, nonce = _passwordProof.NewRandom(), budget = new PeerBudget(_limits) };
             _peers.Add(peer);
             Send(peer, _frames.Encode(NetMessageKind.Challenge, new ChallengeMessage { nonce = peer.nonce, salt = _passwordSalt }));
         }
@@ -410,7 +387,7 @@ namespace Artmann.Net
         // False when the peer was closed and must not be read again.
         private bool TryHandle(Peer peer, byte[] frame)
         {
-            if (frame.Length > NetProtocol.MaxClientMessageBytes)
+            if (frame.Length > _limits.maxClientMessageBytes)
             {
                 CloseBadPeer(peer, $"a frame of {frame.Length} bytes is over the limit");
                 return false;
@@ -505,12 +482,12 @@ namespace Artmann.Net
             if (canCheck && !isRight)
             {
                 StartPasswordCooldown(peer.link.Address);
-                Log(NetLogLevel.Warn, $"Wrong admin password or key from {peer.link.Address}");
+                Log(LogLevel.Warn, $"Wrong admin password or key from {peer.link.Address}");
             }
 
             if (isRight)
             {
-                Log(NetLogLevel.Info, $"{peer.player.name} is admin");
+                Log(LogLevel.Info, $"{peer.player.name} is admin");
             }
 
             // A login that failed or couldn't be checked never demotes: the player keeps what they had.
@@ -550,7 +527,7 @@ namespace Artmann.Net
             }
             else
             {
-                Log(NetLogLevel.Info, $"Admin {peer.player.name}: {message.command} {message.argument}");
+                Log(LogLevel.Info, $"Admin {peer.player.name}: {message.command} {message.argument}");
                 reply = _settings.admin.Run(peer.player.id, message.command, message.argument);
             }
 
@@ -590,7 +567,7 @@ namespace Artmann.Net
 
         private void CloseBadPeer(Peer peer, string reason)
         {
-            Log(NetLogLevel.Warn, $"Closed a peer at {peer.link.Address}: {reason}");
+            Log(LogLevel.Warn, $"Closed a peer at {peer.link.Address}: {reason}");
             peer.link.Close();
         }
 
@@ -605,7 +582,7 @@ namespace Artmann.Net
                 }
 
                 Send(peer, _frames.Encode(NetMessageKind.Refused, new RefusedMessage { reason = (int)refusal, version = _game.Version }));
-                peer.refusedFor = RefusedGraceSeconds;
+                peer.refusedFor = _limits.refusedGraceSeconds;
                 return;
             }
 
@@ -650,7 +627,7 @@ namespace Artmann.Net
                 }
 
                 peer.snapshotIdleSeconds += deltaSeconds;
-                if (peer.snapshotIdleSeconds >= SnapshotIdleTimeoutSeconds)
+                if (peer.snapshotIdleSeconds >= _limits.snapshotIdleTimeoutSeconds)
                 {
                     peer.link.Close();
                     continue;
@@ -673,7 +650,7 @@ namespace Artmann.Net
                     if (peer.snapshotNoticeIn <= 0f)
                     {
                         Send(peer, SnapshotQueuedFrame);
-                        peer.snapshotNoticeIn = SnapshotQueueNoticeSeconds;
+                        peer.snapshotNoticeIn = _limits.snapshotQueueNoticeSeconds;
                     }
                     continue;
                 }
@@ -727,7 +704,7 @@ namespace Artmann.Net
             }
             catch (Exception e)
             {
-                Log(NetLogLevel.Error, $"Could not send the join snapshot: {e}");
+                Log(LogLevel.Error, $"Could not send the join snapshot: {e}");
                 peer.link.Close();
                 return false;
             }
@@ -738,7 +715,7 @@ namespace Artmann.Net
         {
             if (!_passwordCooldowns.ContainsKey(address))
             {
-                _passwordCooldowns[address] = WrongPasswordCooldownSeconds;
+                _passwordCooldowns[address] = _limits.wrongPasswordCooldownSeconds;
             }
         }
 
@@ -791,7 +768,7 @@ namespace Artmann.Net
             return _passwordProof.Matches(hello.proof, _passwordProof.ProofOf(_passwordKey, peer.nonce));
         }
 
-        private static string SanitiseName(string name)
+        private string SanitiseName(string name)
         {
             if (name == null)
             {
@@ -799,7 +776,7 @@ namespace Artmann.Net
             }
 
             var cleaned = name.Replace("<", "").Replace(">", "").Trim();
-            return cleaned.Length > MaxNameLength ? cleaned.Substring(0, MaxNameLength) : cleaned;
+            return cleaned.Length > _limits.maxNameLength ? cleaned.Substring(0, _limits.maxNameLength) : cleaned;
         }
 
         private static string SanitiseColor(string color)
@@ -835,11 +812,12 @@ namespace Artmann.Net
 
         private void SendSnapshot(Peer peer, byte[] snapshot)
         {
-            var count = Math.Max(1, (snapshot.Length + SnapshotPartBytes - 1) / SnapshotPartBytes);
+            var partBytes = _limits.snapshotPartBytes;
+            var count = Math.Max(1, (int)(((long)snapshot.Length + partBytes - 1) / partBytes));
             for (var index = 0; index < count; index++)
             {
-                var offset = index * SnapshotPartBytes;
-                var length = Math.Min(SnapshotPartBytes, snapshot.Length - offset);
+                var offset = index * partBytes;
+                var length = Math.Min(partBytes, snapshot.Length - offset);
                 var part = new byte[length];
                 Buffer.BlockCopy(snapshot, offset, part, 0, length);
                 Send(peer, _frames.Encode(NetMessageKind.SnapshotPart, new SnapshotPartMessage
@@ -954,7 +932,7 @@ namespace Artmann.Net
                 }
 
                 peer.pendingFor += deltaSeconds;
-                if (peer.pendingFor >= HelloDeadlineSeconds)
+                if (peer.pendingFor >= _limits.helloDeadlineSeconds)
                 {
                     peer.link.Close();
                 }
@@ -1047,9 +1025,9 @@ namespace Artmann.Net
             return null;
         }
 
-        private void Log(NetLogLevel level, string message)
+        private void Log(LogLevel level, string message)
         {
-            Logged?.Invoke(level, message);
+            _logger?.Log(level, message);
         }
 
         private class Peer
@@ -1067,7 +1045,7 @@ namespace Artmann.Net
             public float snapshotIdleSeconds;
             public float snapshotNoticeIn;
             public readonly List<ReplyMessage> replies = new();
-            public readonly PeerBudget budget = new();
+            public PeerBudget budget;
             public byte[] adminNonce;
             public bool isAdmin;
         }

@@ -1,4 +1,13 @@
 <Solution>
+  <Project Path="src/Artmann.Net.Abstractions/Artmann.Net.Abstractions.csproj" />
   <Project Path="src/Artmann.Net/Artmann.Net.csproj" />
+  <Project Path="src/Artmann.Net.LiteNet/Artmann.Net.LiteNet.csproj" />
+  <Project Path="src/Artmann.Net.Replication/Artmann.Net.Replication.csproj" />
+  <Project Path="src/Artmann.Net.Steam/Artmann.Net.Steam.csproj" />
+  <Project Path="src/Artmann.Net.Server/Artmann.Net.Server.csproj" />
   <Project Path="tests/Artmann.Net.Tests/Artmann.Net.Tests.csproj" />
+  <Project Path="tests/Artmann.Net.LiteNet.Tests/Artmann.Net.LiteNet.Tests.csproj" />
+  <Project Path="tests/Artmann.Net.Replication.Tests/Artmann.Net.Replication.Tests.csproj" />
+  <Project Path="tests/Artmann.Net.Steam.Tests/Artmann.Net.Steam.Tests.csproj" />
+  <Project Path="tests/Artmann.Net.Server.Tests/Artmann.Net.Server.Tests.csproj" />
 </Solution>

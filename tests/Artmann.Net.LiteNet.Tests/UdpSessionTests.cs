@@ -1,6 +1,6 @@
-using Artmann.Net.LiteNet;
+using Artmann.Net.Tests;
 
-namespace Artmann.Net.Tests
+namespace Artmann.Net.LiteNet.Tests
 {
     // The same session over real UDP sockets on localhost (LiteNetLib).
     public class UdpSessionTests : SessionTestBase

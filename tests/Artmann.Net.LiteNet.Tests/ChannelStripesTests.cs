@@ -1,9 +1,7 @@
 using System.Collections.Generic;
 using System.Linq;
 
-using Artmann.Net.LiteNet;
-
-namespace Artmann.Net.Tests
+namespace Artmann.Net.LiteNet.Tests
 {
     public class ChannelStripesTests
     {

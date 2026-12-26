@@ -24,4 +24,4 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-nuget-
 
-      - run: dotnet test tests/Artmann.Net.Tests/Artmann.Net.Tests.csproj --configuration Release --logger "console;verbosity=normal"
+      - run: dotnet test Artmann.Net.slnx --configuration Release --logger "console;verbosity=normal"

@@ -4,6 +4,7 @@ namespace Artmann.Net
     // for a burst (a batch of orders, or frames held back by a network hiccup).
     public class PeerBudget
     {
+        // The defaults of NetLimits.
         public const int FramesPerSecond = 50;
         public const int BurstFrames = 200;
         public const int BytesPerSecond = 256 * 1024;
@@ -11,13 +12,21 @@ namespace Artmann.Net
         // At least one full message (NetProtocol.MaxClientMessageBytes).
         public const int BurstBytes = 2 * 1024 * 1024;
 
-        private float _frames = BurstFrames;
-        private float _bytes = BurstBytes;
+        private readonly NetLimits _limits;
+        private float _frames;
+        private float _bytes;
+
+        public PeerBudget(NetLimits limits)
+        {
+            _limits = limits;
+            _frames = limits.burstFrames;
+            _bytes = limits.burstBytes;
+        }
 
         public void Refill(float seconds)
         {
-            _frames = Math.Min(BurstFrames, _frames + seconds * FramesPerSecond);
-            _bytes = Math.Min(BurstBytes, _bytes + seconds * BytesPerSecond);
+            _frames = Math.Min(_limits.burstFrames, _frames + seconds * _limits.framesPerSecond);
+            _bytes = Math.Min(_limits.burstBytes, _bytes + seconds * _limits.bytesPerSecond);
         }
 
         // False when the frame is over budget.

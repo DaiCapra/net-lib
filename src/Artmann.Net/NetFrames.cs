@@ -4,58 +4,46 @@ using MessagePack.Resolvers;
 
 namespace Artmann.Net
 {
-    // Message framing: one kind byte, then the body. Bodies are MessagePack, except the game's own bytes
-    // (an update, a game message), which go as they are.
-    // The sessions make their own. A game can make one with its own options, for messages of its own kinds.
     [GeneratedMessagePackResolver]
     internal partial class NetResolver
     {
     }
 
+    // The session's messages: one kind byte, then the body. Bodies are MessagePack, except the game's own
+    // bytes (an update, a game message), which go as they are.
     public class NetFrames
     {
-        private readonly MessagePackSerializerOptions _options;
-
-        // Client messages: no LZ4, so a declared size can't make the reader allocate more than the frame.
-        private readonly MessagePackSerializerOptions _plainOptions;
-
-        public NetFrames() : this(MessagePackSerializerOptions.Standard
+        private readonly MessagePackSerializerOptions _options = MessagePackSerializerOptions.Standard
             .WithResolver(CompositeResolver.Create(
                 BuiltinResolver.Instance,
                 NetResolver.Instance,
                 DynamicGenericResolver.Instance))
-            .WithCompression(MessagePackCompression.Lz4BlockArray))
-        {
-        }
+            .WithCompression(MessagePackCompression.Lz4BlockArray);
 
-        public NetFrames(MessagePackSerializerOptions options)
+        // Client messages: no LZ4, so a declared size can't make the reader allocate more than the frame.
+        private readonly MessagePackSerializerOptions _plainOptions;
+
+        public NetFrames()
         {
-            _options = options;
-            _plainOptions = options
+            _plainOptions = _options
                 .WithCompression(MessagePackCompression.None)
                 .WithSecurity(MessagePackSecurity.UntrustedData);
         }
 
-        public byte[] Encode<T>(NetMessageKind kind, T body) => Encode((byte)kind, body);
-
-        public byte[] Encode<T>(byte kind, T body)
+        public byte[] Encode<T>(NetMessageKind kind, T body)
         {
             return Wrap(kind, MessagePackSerializer.Serialize(body, _options));
         }
 
-        public byte[] EncodePlain<T>(NetMessageKind kind, T body) => EncodePlain((byte)kind, body);
-
-        public byte[] EncodePlain<T>(byte kind, T body)
+        public byte[] EncodePlain<T>(NetMessageKind kind, T body)
         {
             return Wrap(kind, MessagePackSerializer.Serialize(body, _plainOptions));
         }
 
-        public byte[] Wrap(NetMessageKind kind, byte[] body) => Wrap((byte)kind, body);
-
-        private static byte[] Wrap(byte kind, byte[] body)
+        public byte[] Wrap(NetMessageKind kind, byte[] body)
         {
             var frame = new byte[body.Length + 1];
-            frame[0] = kind;
+            frame[0] = (byte)kind;
             Buffer.BlockCopy(body, 0, frame, 1, body.Length);
             return frame;
         }

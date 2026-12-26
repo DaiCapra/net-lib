@@ -7,7 +7,13 @@ namespace Artmann.Net
     {
         public const int MaxBytes = 512 * 1024 * 1024;
 
+        private readonly int _maxBytes;
         private int _parts;
+
+        public PartAssembly(int maxBytes = MaxBytes)
+        {
+            _maxBytes = maxBytes;
+        }
 
         public byte[] Bytes { get; private set; }
         public int Received { get; private set; }
@@ -61,9 +67,9 @@ namespace Artmann.Net
             return isInOrder && Received + part.bytes.Length <= Total;
         }
 
-        private static bool IsValidTotal(int totalBytes)
+        private bool IsValidTotal(int totalBytes)
         {
-            return totalBytes >= 0 && totalBytes <= MaxBytes;
+            return totalBytes >= 0 && totalBytes <= _maxBytes;
         }
 
         private void Start(int totalBytes)

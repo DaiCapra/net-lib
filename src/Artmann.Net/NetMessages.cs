@@ -9,6 +9,8 @@ namespace Artmann.Net
     {
         public const int Version = 16;
 
+        // The rest are the defaults of NetLimits.
+
         // How long a silent link lives before it counts as dropped. Long, so a flaky network can
         // recover while the client shows "Waiting for host"; the player drops the host, not this.
         public const int DisconnectTimeoutMs = 30000;

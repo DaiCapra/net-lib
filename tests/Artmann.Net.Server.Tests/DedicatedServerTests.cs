@@ -1,0 +1,141 @@
+using System.Net;
+using System.Net.Sockets;
+
+namespace Artmann.Net.Server.Tests
+{
+    public class DedicatedServerTests : ServerTestBase
+    {
+        // The whole run: frames, a command from the CLI, and a stop that saves.
+        [Test]
+        public void Runs_Frames_Takes_A_Command_And_Saves_On_Stop()
+        {
+            var answers = new List<string>();
+            Task cli = null;
+            game.onFrame = () => cli ??= Task.Run(() =>
+            {
+                AdminClient.Send(Id, folder, new AdminRequest { command = "mode", argument = "Down" }, out var mode);
+                answers.Add(mode.message);
+                AdminClient.Send(Id, folder, new AdminRequest { command = "stop" }, out var stop);
+                answers.Add(stop.message);
+            });
+
+            Assert.That(server.Run(), Is.True);
+
+            Assert.That(cli.Wait(10000), Is.True);
+            Assert.That(answers, Is.EqualTo(new[] { "Did mode.", "Saved and stopped." }));
+            Assert.That(game.FrameCount, Is.GreaterThan(1));
+            Assert.That(game.log, Is.EqualTo(new[] { "pause", "mode Down", "save on stop" }));
+            Assert.That(server.Port, Is.Zero);
+        }
+
+        // A second game needs no more than this.
+        [Test]
+        public void Makes_Its_Own_Loop_When_The_Game_Gives_None()
+        {
+            using var own = new DedicatedServer(game, setup, logger);
+            game.onFrame = own.Stop;
+            var before = SynchronizationContext.Current;
+            try
+            {
+                Assert.That(own.Run(), Is.True);
+            }
+            finally
+            {
+                SynchronizationContext.SetSynchronizationContext(before);
+            }
+
+            Assert.That(game.FrameCount, Is.EqualTo(1));
+        }
+
+        [Test]
+        public void Broken_Frame_Saves_Only_The_Crash_Slot()
+        {
+            game.onFrame = () => throw new InvalidOperationException("boom");
+
+            Assert.That(server.Run(), Is.False);
+
+            Assert.That(game.log, Is.EqualTo(new[] { "pause", $"save {ServerLoop.CrashSlot}" }));
+            Assert.That(loop.IsCrashSaved, Is.True);
+            Assert.That(logger.lines, Has.Some.StartsWith("Error").And.Some.Contains("boom"));
+        }
+
+        [Test]
+        public void Failed_Save_On_Stop_Is_Told()
+        {
+            game.canSave = false;
+            game.onFrame = server.Stop;
+
+            Assert.That(server.Run(), Is.True);
+
+            Assert.That(logger.lines, Has.Some.StartsWith("Error The save on stop failed."));
+        }
+
+        [Test]
+        public void Port_In_Use_Stops_The_Start()
+        {
+            using var taken = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+            setup.config.port = ((IPEndPoint)taken.Client.LocalEndPoint).Port;
+
+            Assert.That(() => server.Run(), Throws.InstanceOf<ServerConfigException>().With.Message.Contains(setup.config.port.ToString()));
+        }
+
+        [Test]
+        public void Empty_Server_Is_Paused_And_A_Player_Starts_It()
+        {
+            server.Listen();
+            var client = Join();
+            Assert.That(game.isPaused, Is.False);
+
+            client.Disconnect();
+            Frames(() => game.Session.Players.Count == 0 && game.isPaused);
+
+            Assert.That(game.log, Is.EqualTo(new[] { "pause", "resume", "save and pause" }));
+        }
+
+        [Test]
+        public void Pause_Can_Be_Turned_Off()
+        {
+            setup.config.pauseWhenEmpty = false;
+
+            server.Listen();
+
+            Assert.That(game.log, Is.Empty);
+        }
+
+        [Test]
+        public void Joins_And_Leaves_Are_Logged_With_The_Address()
+        {
+            server.Listen();
+            var client = Join("Sam");
+
+            Assert.That(logger.lines, Has.Some.StartsWith("Info Sam joined from 127.0.0.1"));
+            client.Disconnect();
+            Frames(() => logger.lines.Contains("Info Sam left (0 on)"));
+        }
+
+        [Test]
+        public void Time_Before_The_Run_Is_Not_Played()
+        {
+            var clock = new SteppedClock();
+            var ownLoop = new ServerLoop(game, new MainThread(), clock, logger);
+            clock.Skip(60);
+            game.onFrame = ownLoop.Stop;
+
+            ownLoop.Run();
+
+            Assert.That(clock.UnscaledDeltaTime, Is.LessThan(1f));
+        }
+
+        [Test]
+        public void Posted_Work_Runs_In_A_Frame()
+        {
+            var ran = false;
+            loop.MainThread.Post(_ => ran = true, null);
+            Assert.That(ran, Is.False);
+
+            loop.Frame();
+
+            Assert.That(ran, Is.True);
+        }
+    }
+}

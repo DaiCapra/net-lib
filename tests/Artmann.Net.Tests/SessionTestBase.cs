@@ -21,8 +21,13 @@ namespace Artmann.Net.Tests
             game = new CounterGame();
             host = new HostSession(game) { sendInterval = 0f };
             game.host = host;
+            Listen(new NetLimits());
+        }
+
+        protected void Listen(NetLimits limits)
+        {
             listener = StartListener();
-            host.Listen(listener, new NetHostSettings { hostName = "Host", password = Password });
+            host.Listen(listener, new NetHostSettings { hostName = "Host", password = Password, limits = limits });
         }
 
         [TearDown]
@@ -51,10 +56,10 @@ namespace Artmann.Net.Tests
         {
         }
 
-        protected Client Connect(byte fingerprint = 1, string password = null)
+        protected Client Connect(byte fingerprint = 1, string password = null, NetLimits limits = null)
         {
             var clientGame = new CounterGame { fingerprint = new[] { fingerprint } };
-            var client = new Client { game = clientGame, session = new ClientSession(clientGame) };
+            var client = new Client { game = clientGame, session = new ClientSession(clientGame, null, limits) };
             client.session.Connect(OpenLink(), new HelloMessage { protocol = NetProtocol.Version, name = "Client" }, password ?? Password ?? "");
             _clients.Add(client);
             return client;

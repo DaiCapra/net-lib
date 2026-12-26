@@ -1,8 +1,6 @@
 using System;
 
-using Artmann.Net.LiteNet;
-
-namespace Artmann.Net.Tests
+namespace Artmann.Net.LiteNet.Tests
 {
     public class LiteNetWarmTests
     {

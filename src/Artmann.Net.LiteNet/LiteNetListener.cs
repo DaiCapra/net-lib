@@ -14,15 +14,18 @@ namespace Artmann.Net.LiteNet
         private readonly Queue<ITransport> _accepted = new();
         private readonly Dictionary<int, LiteNetPeerTransport> _links = new();
         private readonly string _key;
+        private readonly NetLimits _limits;
 
         // The key is the game's own word: a connector with another one is turned away, as are other programs on the port.
-        public LiteNetListener(string key)
+        // limits: null keeps the defaults.
+        public LiteNetListener(string key, NetLimits limits = null)
         {
             _key = key;
+            _limits = limits ?? new NetLimits();
             _manager = new NetManager(this)
             {
                 EnableStatistics = true,
-                DisconnectTimeout = NetProtocol.DisconnectTimeoutMs,
+                DisconnectTimeout = _limits.disconnectTimeoutMs,
                 ChannelsCount = ChannelStripes.Channels,
             };
         }
@@ -129,7 +132,7 @@ namespace Artmann.Net.LiteNet
 
         public override void OnPeerConnected(NetPeer peer)
         {
-            var link = new LiteNetPeerTransport(peer);
+            var link = new LiteNetPeerTransport(peer, _limits.maxClientMessageBytes);
             _links[peer.Id] = link;
             _accepted.Enqueue(link);
         }
