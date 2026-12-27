@@ -16,8 +16,14 @@ namespace Artmann.Net.Server
         public BanFile bans = BanFile.InMemory();
         public AdminFile admins = AdminFile.InMemory();
 
-        // Who the server is to its players: their games remember its public key. This one is for this run only;
-        // ServerKeyFile.Load gives the one that lasts.
-        public SecureKey key = SecureKey.Create();
+        // Who the server is to its players: their games remember its public key. Unless one is set, it is made when
+        // first asked for, and is for this run only; ServerKeyFile.Load gives the one that lasts.
+        public SecureKey key
+        {
+            get => _key ??= SecureKey.Create();
+            set => _key = value;
+        }
+
+        private SecureKey? _key;
     }
 }
