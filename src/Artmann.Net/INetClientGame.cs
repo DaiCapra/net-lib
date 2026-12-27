@@ -16,9 +16,15 @@ namespace Artmann.Net
         bool OnUpdate(byte[] update);
 
         // The host's answer to the command sent as this request. It comes after the update with its result.
-        void OnReply(uint request, byte[] reply);
+        // Not for a command sent as a type (ClientSession.Send<T>), whose answer goes to whoever sent it.
+        void OnReply(uint request, byte[] reply)
+        {
+        }
 
-        // Anything else the host's game sent (HostSession.Send and SendAll).
-        void OnMessage(byte[] message);
+        // Anything else the host's game sent as its own bytes (HostSession.Send and SendAll). A message sent
+        // as a type goes to that type's handler (ClientSession.OnMessage<T>).
+        void OnMessage(byte[] message)
+        {
+        }
     }
 }

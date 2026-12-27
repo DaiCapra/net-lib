@@ -13,7 +13,7 @@ One player is the **host** and runs the authoritative simulation. Every other pl
 - From then on the host sends incremental **updates**, about 20 times per second.
 - A client whose replica has diverged from the host rejoins and receives a fresh snapshot.
 
-The library handles transport and session management: connections, the lobby, passwords, admins, and the delivery of snapshots, updates and commands. Payloads are opaque byte arrays, so serialization and meaning are up to your game.
+The library handles transport and session management: connections, the lobby, passwords, admins, and the delivery of snapshots, updates and commands. Commands and messages are sent as your own types. The world travels as bytes that your game produces, with the built-in serializer, the change detection in `Artmann.Net.Replication`, or a format of your own.
 
 ## Install
 
@@ -35,25 +35,6 @@ Then reference the projects you need from `lib/net-lib/src`:
 
 The world is a single counter, and any player can ask the host to add to it.
 
-The library only carries byte arrays, so the game needs a way to turn its own types into bytes and back. This example defines the world and the command as ordinary types and serializes them as JSON, which keeps the code readable. A real game would likely pick a compact binary format such as MessagePack; the library does not care which.
-
-```csharp
-using System.Text.Json;
-
-public class World
-{
-    public int Counter { get; set; }
-}
-
-public record AddCommand(int Amount);
-
-public static class Bytes
-{
-    public static byte[] From<T>(T value) => JsonSerializer.SerializeToUtf8Bytes(value);
-    public static T To<T>(byte[] bytes) => JsonSerializer.Deserialize<T>(bytes)!;
-}
-```
-
 ```
 client                              host
   Send(command)      ───────►   OnCommand      executes the command
@@ -61,9 +42,22 @@ client                              host
   OnUpdate           ◄───────   WriteUpdate    every send round
 ```
 
+The world and the command are ordinary types:
+
+```csharp
+public class World
+{
+    public int Counter;
+}
+
+public record AddCommand(int Amount);
+```
+
+Commands are sent as they are. Snapshots and updates are byte arrays that the game produces; this example writes them with `NetCodec.Default`, the built-in serializer. It takes any public type and sends its public fields and properties, with nothing to annotate.
+
 ### Host
 
-The host implements `INetHostGame`, which hands the world to the session and handles incoming commands.
+The host implements `INetHostGame`, which supplies the world: all of it for a player who joins, and what changed for those already in.
 
 ```csharp
 using Artmann.Net;
@@ -71,32 +65,21 @@ using Artmann.Net;
 public class HostGame : INetHostGame
 {
     public World world = new();
-    public HostSession session;
 
     // Clients whose fingerprint differs are refused, which keeps out incompatible builds.
     public string Version => "1.0";
     public byte[] Fingerprint() => new byte[] { 1 };
 
     // The complete world, for a player who just joined.
-    public byte[] WriteSnapshot(int playerId) => Bytes.From(world);
+    public byte[] WriteSnapshot(int playerId) => NetCodec.Default.Write(world);
 
     // What changed since this player's last update, or null if nothing did.
     // The world here is small enough to send in full every time.
-    public byte[]? WriteUpdate(int playerId) => Bytes.From(world);
-
-    // Every command must be answered with a reply that carries the same request number.
-    public void OnCommand(int playerId, uint request, byte[] command)
-    {
-        var add = Bytes.To<AddCommand>(command);
-        world.Counter += add.Amount;
-        session.Reply(playerId, request, Array.Empty<byte>());
-    }
-
-    public void OnMessage(int playerId, byte[] message) { }
+    public byte[]? WriteUpdate(int playerId) => NetCodec.Default.Write(world);
 }
 ```
 
-Create a session and start listening:
+Create a session, give it a handler for each command type, and start listening:
 
 ```csharp
 using Artmann.Net;
@@ -104,17 +87,18 @@ using Artmann.Net.LiteNet;
 
 var game = new HostGame();
 var host = new HostSession(game);
-game.session = host;
+
+host.OnCommand<AddCommand>((playerId, add) => game.world.Counter += add.Amount);
 
 var listener = new LiteNetListener("my-game");
 listener.Start(7777);
-host.Listen(listener, new NetHostSettings { hostName = "Ann" });
+host.Listen(listener, new NetHostSettings { hostName = "Alice" });
 ```
 
 Then drive the session from your game loop:
 
 ```csharp
-host.Receive(deltaSeconds);   // process incoming commands
+host.Receive(deltaSeconds);   // run the handlers of incoming commands
 // ... simulate ...
 host.Update(deltaSeconds);    // send updates when a round is due
 ```
@@ -135,19 +119,16 @@ public class ClientGame : INetClientGame
 
     public bool OnSnapshot(byte[] snapshot)
     {
-        world = Bytes.To<World>(snapshot);
+        world = NetCodec.Default.Read<World>(snapshot);
         return true;
     }
 
     // Returning false marks the replica as out of sync and ends the session; the client can then rejoin.
     public bool OnUpdate(byte[] update)
     {
-        world = Bytes.To<World>(update);
+        world = NetCodec.Default.Read<World>(update);
         return true;
     }
-
-    public void OnReply(uint request, byte[] reply) { }
-    public void OnMessage(byte[] message) { }
 }
 ```
 
@@ -162,9 +143,7 @@ var client = new ClientSession(game);
 
 var link = new LiteNetConnector("my-game");   // the key must match the listener's
 link.Connect("127.0.0.1", 7777);
-
-var hello = new HelloMessage { protocol = NetProtocol.Version, name = "Bo" };
-client.Connect(link, hello, password: "");
+client.Connect(link, name: "Bob");
 ```
 
 Then drive the session from your game loop:
@@ -183,11 +162,43 @@ if (client.State == NetClientState.Ready)
 Once `LoadWorld` succeeds, the state is `NetClientState.Joined` and the client can send commands:
 
 ```csharp
-// Ask the host to add 5. The request number is yours to choose and comes back in OnReply.
-client.Send(request: 1, Bytes.From(new AddCommand(5)));
+client.Send(new AddCommand(5));
 ```
 
 After the next update, `world.Counter` is 5 on the host and on every client.
+
+### Replies and messages
+
+A command handler can return a value, which goes back to the client that sent the command:
+
+```csharp
+// Host
+host.OnCommand<AddCommand, int>((playerId, add) => game.world.Counter += add.Amount);
+
+// Client
+client.Send(new AddCommand(5), (int total) => Console.WriteLine($"The counter is now {total}."));
+```
+
+Anything that is neither world state nor a command can be sent as a message, in either direction:
+
+```csharp
+public record Chat(string Text);
+
+// Host: pass a player's line on to everyone.
+host.OnMessage<Chat>((playerId, chat) => host.SendAll(chat));
+
+// Client
+client.OnMessage<Chat>(chat => Console.WriteLine(chat.Text));
+client.SendMessage(new Chat("hello"));
+```
+
+Every type that is sent needs a handler on the receiving side. A command or message without one is treated as a protocol error, and the connection it came over is closed.
+
+### Serialization
+
+`NetCodec` is MessagePack underneath, so a type annotated with `[MessagePackObject]` is written in its compact form. To use another serializer, implement `INetCodec` (two methods) and pass it to both sessions.
+
+The byte-level API remains for games that write their own bytes: `client.Send(request, bytes)` arrives in `INetHostGame.OnCommand`, and the host answers with `host.Reply`.
 
 ## Example: automatic change detection
 
@@ -196,8 +207,7 @@ Sending the whole world on every update does not scale, and tracking changes by 
 **1. Register your state.** The host and the clients must register the same sections under the same names.
 
 ```csharp
-using System.Buffers;
-using System.Text;
+using Artmann.Net;
 using Artmann.Net.Replication;
 
 public class World
@@ -205,22 +215,20 @@ public class World
     public Dictionary<ulong, string> items = new();
     public string weather = "sun";
 
-    public Replicator replicator = new();
+    public Replicator replicator = new(codec: NetCodec.Default);
 
     public World()
     {
         // A keyed collection: only entries that were added, changed or removed are sent.
-        replicator.AddMap("items", () => items, WriteText, ReadText);
+        replicator.AddMap("items", () => items);
 
         // A single value: sent in full whenever it changes.
-        replicator.AddValue("weather", into => WriteText(weather, into), bytes => weather = ReadText(bytes));
+        replicator.AddValue("weather", () => weather, value => weather = value);
     }
-
-    // Serialization for one entry.
-    private static void WriteText(string text, IBufferWriter<byte> into) => Encoding.UTF8.GetBytes(text, into);
-    private static string ReadText(ReadOnlySpan<byte> bytes) => Encoding.UTF8.GetString(bytes);
 }
 ```
+
+The codec serializes the entries and values. Each registration also has an overload that takes your own write and read functions, for state that needs a hand-tuned encoding.
 
 **2. Register the player when they join.** `Join` returns the version that the snapshot corresponds to. Include it in the snapshot so the client knows where its updates start.
 

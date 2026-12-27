@@ -14,6 +14,7 @@ namespace Artmann.Net.Replication
         private const byte Format = 2;
 
         private readonly ILogger _logger;
+        private readonly INetCodec _codec;
         private readonly List<Section> _sections = new();
         private readonly Dictionary<string, Section> _sectionsByName = new();
         private readonly Dictionary<string, Channel> _channels = new();
@@ -31,10 +32,12 @@ namespace Artmann.Net.Replication
         // Client: where the last update ended. 0 before Start.
         private ulong _applied;
 
-        // Without a logger, nothing is logged.
-        public Replicator(ILogger logger = null)
+        // Without a logger, nothing is logged. codec: turns the items, values and messages declared without a
+        // write and a read of their own into bytes; the same on the host and its clients.
+        public Replicator(ILogger logger = null, INetCodec codec = null)
         {
             _logger = logger;
+            _codec = codec;
         }
 
         // Host: with no readers nothing is scanned or kept.
@@ -80,6 +83,14 @@ namespace Artmann.Net.Replication
             return map;
         }
 
+        // The same, with the replicator's codec for the items.
+        public MapTable<T> AddMap<T>(string name, Func<IDictionary<ulong, T>> items, Func<T, ulong> hash = null, int sweep = 1,
+            int rowsPerUpdate = 0)
+        {
+            var codec = CodecFor(name);
+            return AddMap(name, items, (item, into) => codec.Write(item, into), bytes => codec.Read<T>(bytes), hash, sweep, rowsPerUpdate);
+        }
+
         // State sent whole when it changed. hash: changes when the value does, so it isn't written just
         // to compare it. always: sent with every update, which makes one every time. onSignal: a scan
         // looks at it only after a Signal, or when a reader joins.
@@ -91,11 +102,31 @@ namespace Artmann.Net.Replication
             return section.Value;
         }
 
+        // The same, with the replicator's codec for the value: get reads it on the host, set puts it on a client.
+        public ReplicatedValue AddValue<T>(string name, Func<T> get, Action<T> set, bool always = false, Func<ulong> hash = null,
+            bool onSignal = false)
+        {
+            var codec = CodecFor(name);
+            return AddValue(name, into => codec.Write(get(), into), bytes => set(codec.Read<T>(bytes)), always, hash, onSignal);
+        }
+
         public Channel<T> AddChannel<T>(string name, Action<T, IBufferWriter<byte>> write, Func<ReadOnlySpan<byte>, T> read)
         {
             var channel = new Channel<T>(name, this, write, read);
             _channels.Add(name, channel);
             return channel;
+        }
+
+        // The same, with the replicator's codec for the messages.
+        public Channel<T> AddChannel<T>(string name)
+        {
+            var codec = CodecFor(name);
+            return AddChannel<T>(name, (message, into) => codec.Write(message, into), bytes => codec.Read<T>(bytes));
+        }
+
+        private INetCodec CodecFor(string name)
+        {
+            return _codec ?? throw new InvalidOperationException($"'{name}' has no write and read of its own, and the replicator was given no codec.");
         }
 
         private void Add(Section section)

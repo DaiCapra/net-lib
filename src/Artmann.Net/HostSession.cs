@@ -30,7 +30,8 @@ namespace Artmann.Net
     // the same frame, and Update after it, paused or not (Update receives too when Receive wasn't called).
     // A client says Hello, gets Welcome and the world, then updates. In a lobby (OpenLobby) the world waits
     // for StartGame, so players can gather before it exists. A command's reply goes out after the update of
-    // the same frame.
+    // the same frame. A command or a message can also come as one of the game's types, to the handler the game
+    // gave for that type (OnCommand, OnMessage); a codec turns it into bytes and back.
     public class HostSession
     {
         // Updates go out 20 times a second. Counts of updates that stand for a time use SendsPerSecond.
@@ -48,7 +49,16 @@ namespace Artmann.Net
 
         private readonly INetHostGame _game;
         private readonly ILogger _logger;
+        private readonly INetCodec _codec;
+
+        // Reads what clients sent.
+        private readonly INetCodec _clientCodec;
         private readonly NetFrames _frames = new();
+
+        // What the game does with a command or a message sent as a type, by the type's name. A command's gives
+        // the reply's bytes.
+        private readonly Dictionary<string, Func<int, byte[], byte[]>> _commands = new();
+        private readonly Dictionary<string, Action<int, byte[]>> _messages = new();
         private readonly List<HostPeer> _peers = new();
         private readonly List<NetPlayer> _players = new();
         private PasswordGate _passwords;
@@ -77,11 +87,13 @@ namespace Artmann.Net
         private Func<byte[]> _writeLobby;
         private byte[] _lobbyState;
 
-        // logger: null logs nothing.
-        public HostSession(INetHostGame game, ILogger logger = null)
+        // logger: null logs nothing. codec: for what is sent as one of the game's types; null is NetCodec.
+        public HostSession(INetHostGame game, ILogger logger = null, INetCodec codec = null)
         {
             _game = game;
             _logger = logger;
+            _codec = codec ?? NetCodec.Default;
+            _clientCodec = codec ?? NetCodec.Untrusted;
         }
 
         // A player was accepted into the lobby or the running game.
@@ -199,6 +211,33 @@ namespace Artmann.Net
             }
         }
 
+        // What the game does with a command sent as this type (ClientSession.Send<T>). When it returns, the player
+        // gets a reply with nothing in it. One handler per type: a later one takes the first one's place. Give
+        // them before players join: a command of a type without a handler closes the player's link, and so does
+        // a handler that throws.
+        public void OnCommand<T>(Action<int, T> handler)
+        {
+            _commands[TypeName<T>.value] = (playerId, bytes) =>
+            {
+                handler(playerId, _clientCodec.Read<T>(bytes));
+                return Array.Empty<byte>();
+            };
+        }
+
+        // The same, and the reply is what the handler returns: it goes to whoever sent the command
+        // (ClientSession.Send<T, TReply>).
+        public void OnCommand<T, TReply>(Func<int, T, TReply> handler)
+        {
+            _commands[TypeName<T>.value] = (playerId, bytes) => _codec.Write(handler(playerId, _clientCodec.Read<T>(bytes)));
+        }
+
+        // What the game does with a message sent as this type (ClientSession.SendMessage<T>). As with commands,
+        // a message of a type without a handler closes the player's link.
+        public void OnMessage<T>(Action<int, T> handler)
+        {
+            _messages[TypeName<T>.value] = (playerId, bytes) => handler(playerId, _clientCodec.Read<T>(bytes));
+        }
+
         // The game's own message to one joined player.
         public void Send(int playerId, byte[] message)
         {
@@ -209,10 +248,27 @@ namespace Artmann.Net
             }
         }
 
+        // The same, as one of the game's types: it goes to the handler the player's game gave for the type
+        // (ClientSession.OnMessage<T>).
+        public void Send<T>(int playerId, T message)
+        {
+            var peer = FindPeer(playerId);
+            if (peer != null && peer.IsJoined)
+            {
+                Send(peer, EncodeTyped(message));
+            }
+        }
+
         // The game's own message to every joined player. Check ClientCount before writing one nobody gets.
         public void SendAll(byte[] message)
         {
             SendToJoined(() => _frames.Wrap(NetMessageKind.Message, message));
+        }
+
+        // The same, as one of the game's types. Written only when someone gets it.
+        public void SendAll<T>(T message)
+        {
+            SendToJoined(() => EncodeTyped(message));
         }
 
         // Puts what was sent since Update on the wire now.
@@ -470,6 +526,13 @@ namespace Artmann.Net
                     }
 
                     break;
+                case NetMessageKind.Typed:
+                    if (peer.hasWorld)
+                    {
+                        HandleTyped(peer, frame);
+                    }
+
+                    break;
                 case NetMessageKind.AdminChallengeRequest:
                     SendChallenge(peer, NetMessageKind.AdminChallenge);
                     break;
@@ -579,10 +642,42 @@ namespace Artmann.Net
             }
 
             var message = _frames.DecodePlain<CommandMessage>(frame);
-            if (message != null)
+            if (message == null)
             {
-                _game.OnCommand(peer.player.id, message.request, message.bytes ?? Array.Empty<byte>());
+                return;
             }
+
+            var bytes = message.bytes ?? Array.Empty<byte>();
+            if (message.type == null)
+            {
+                _game.OnCommand(peer.player.id, message.request, bytes);
+            }
+            else if (_commands.TryGetValue(message.type, out var handler))
+            {
+                peer.replies.Add(new ReplyMessage { request = message.request, bytes = handler(peer.player.id, bytes) });
+            }
+            else
+            {
+                CloseBadPeer(peer, $"it sent a command '{CleanForLog(message.type)}' that the game has no handler for");
+            }
+        }
+
+        private void HandleTyped(HostPeer peer, byte[] frame)
+        {
+            var message = _frames.DecodePlain<TypedMessage>(frame);
+            if (message?.type != null && _messages.TryGetValue(message.type, out var handler))
+            {
+                handler(peer.player.id, message.bytes ?? Array.Empty<byte>());
+            }
+            else
+            {
+                CloseBadPeer(peer, $"it sent a message '{CleanForLog(message?.type)}' that the game has no handler for");
+            }
+        }
+
+        private byte[] EncodeTyped<T>(T message)
+        {
+            return _frames.Encode(NetMessageKind.Typed, new TypedMessage { type = TypeName<T>.value, bytes = _codec.Write(message) });
         }
 
         private void CloseBadPeer(HostPeer peer, string reason)

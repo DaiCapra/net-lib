@@ -36,20 +36,32 @@ namespace Artmann.Net
     // A client's side of a session, with no game in it: the host's world and updates reach the game as bytes
     // (INetClientGame). Call Update every frame. Once the world is in (WorldReady), the game's load flow calls
     // LoadWorld, under its loading screen. From then on the game gets the host's updates, and sends its
-    // commands with Send.
+    // commands with Send. A command or a message can also go as one of the game's types (Send<T>,
+    // SendMessage<T>, OnMessage<T>); a codec turns it into bytes and back.
     public class ClientSession
     {
         // The host sends every send interval, even with nothing changed, so a gap this long
         // means it stalled or the link dropped. The default of NetLimits.hostSilentAfter.
         public const float HostSilentAfter = 1.5f;
 
+        // Commands sent as a type are numbered from here, away from the numbers a game picks for its own.
+        private const uint FirstTypedRequest = 0x8000_0000;
+
         private readonly INetClientGame _game;
         private readonly ILogger _logger;
+        private readonly INetCodec _codec;
         private readonly NetFrames _frames = new();
         private readonly List<NetPlayer> _players = new();
 
         // When each command still waiting for its reply was sent (Stopwatch ticks), by request.
         private readonly Dictionary<uint, long> _sentAt = new();
+
+        // What the game does with a message sent as a type, by the type's name.
+        private readonly Dictionary<string, Action<byte[]>> _messages = new();
+
+        // The commands sent as a type that wait for their reply, by request: who gets it, or null for nobody.
+        private readonly Dictionary<uint, Action<byte[]>> _typedReplies = new();
+        private uint _nextTypedRequest = FirstTypedRequest;
 
         // Frames that arrive once the snapshot is in, handled after LoadWorld.
         private readonly List<byte[]> _held = new();
@@ -73,11 +85,13 @@ namespace Artmann.Net
         private bool _isAdminChallengeAsked;
         private AdminLogin _sentLogin;
 
-        // logger: null logs nothing. limits: null keeps the defaults.
-        public ClientSession(INetClientGame game, ILogger logger = null, NetLimits limits = null)
+        // logger: null logs nothing. limits: null keeps the defaults. codec: for what is sent as one of the game's
+        // types, the same as the host's; null is NetCodec.
+        public ClientSession(INetClientGame game, ILogger logger = null, NetLimits limits = null, INetCodec codec = null)
         {
             _game = game;
             _logger = logger;
+            _codec = codec ?? NetCodec.Default;
             _limits = limits ?? new NetLimits();
             _joinParts = new PartAssembly(_limits.maxSnapshotBytes);
         }
@@ -153,6 +167,12 @@ namespace Artmann.Net
             _players.Clear();
             _hello = hello;
             _password = password;
+        }
+
+        // The same, with a hello made from the player's name and colour ('#' and 6 or 8 hex digits, or none).
+        public void Connect(ITransport link, string name, string password = "", string color = "")
+        {
+            Connect(link, new HelloMessage { protocol = NetProtocol.Version, name = name, color = color }, password);
         }
 
         public void Disconnect()
@@ -246,7 +266,8 @@ namespace Artmann.Net
         }
 
         // A command, as the game's bytes, under a number the game picks. The reply comes back with
-        // the same number (INetClientGame.OnReply). Only while joined.
+        // the same number (INetClientGame.OnReply). Only while joined. A game that also sends commands as types
+        // picks its numbers under 2^31: the session numbers those from there.
         public void Send(uint request, byte[] command)
         {
             if (State != NetClientState.Joined)
@@ -258,6 +279,22 @@ namespace Artmann.Net
             Send(NetMessageKind.Command, new CommandMessage { request = request, bytes = command });
         }
 
+        // A command as one of the game's types: it goes to the handler the host's game gave for T
+        // (HostSession.OnCommand<T>). The session numbers it, and its reply does not come to
+        // INetClientGame.OnReply. Sent as T, also when the command is of a type derived from it. Only while
+        // joined.
+        public void Send<T>(T command)
+        {
+            SendTyped(command, null);
+        }
+
+        // The same, and onReply gets what the host's handler returned (HostSession.OnCommand<T, TReply>), after
+        // the update with the command's result.
+        public void Send<T, TReply>(T command, Action<TReply> onReply)
+        {
+            SendTyped(command, bytes => onReply(_codec.Read<TReply>(bytes)));
+        }
+
         // The game's own message to the host's game. Only while joined.
         public void SendMessage(byte[] message)
         {
@@ -265,6 +302,24 @@ namespace Artmann.Net
             {
                 _link.Send(_frames.Wrap(NetMessageKind.Message, message));
             }
+        }
+
+        // The same, as one of the game's types: it goes to the handler the host's game gave for T
+        // (HostSession.OnMessage<T>).
+        public void SendMessage<T>(T message)
+        {
+            if (State == NetClientState.Joined)
+            {
+                Send(NetMessageKind.Typed, new TypedMessage { type = TypeName<T>.value, bytes = _codec.Write(message) });
+            }
+        }
+
+        // What the game does with a message the host sent as this type (HostSession.Send<T> and SendAll<T>). One
+        // handler per type: a later one takes the first one's place. Give them before connecting: a message of
+        // a type without a handler ends the session.
+        public void OnMessage<T>(Action<T> handler)
+        {
+            _messages[TypeName<T>.value] = bytes => handler(_codec.Read<T>(bytes));
         }
 
         // Puts what was sent on the wire now, so a click doesn't wait for the link's own timer.
@@ -321,6 +376,24 @@ namespace Artmann.Net
         private void Send<T>(NetMessageKind kind, T body)
         {
             _link?.Send(_frames.EncodePlain(kind, body));
+        }
+
+        private void SendTyped<T>(T command, Action<byte[]> onReply)
+        {
+            if (State != NetClientState.Joined)
+            {
+                return;
+            }
+
+            // Written first: a command that can't be written leaves nothing waiting.
+            var bytes = _codec.Write(command);
+            var request = _nextTypedRequest;
+
+            // Past the last number it starts over.
+            _nextTypedRequest = Math.Max(request + 1, FirstTypedRequest);
+            _typedReplies[request] = onReply;
+            _sentAt[request] = Stopwatch.GetTimestamp();
+            Send(NetMessageKind.Command, new CommandMessage { request = request, bytes = bytes, type = TypeName<T>.value });
         }
 
         // Ready: the rest is held until the world is loaded, but still read, so a lost host shows.
@@ -404,6 +477,9 @@ namespace Artmann.Net
                     break;
                 case NetMessageKind.Message:
                     _game.OnMessage(_frames.BodyOf(frame));
+                    break;
+                case NetMessageKind.Typed:
+                    OnTyped(_frames.Decode<TypedMessage>(frame));
                     break;
                 case NetMessageKind.Players:
                     SetPlayers(_frames.Decode<PlayersMessage>(frame).players);
@@ -556,7 +632,27 @@ namespace Artmann.Net
                 LastRoundTripMs = (float)Stopwatch.GetElapsedTime(sentAt).TotalMilliseconds;
             }
 
-            _game.OnReply(reply.request, reply.bytes ?? Array.Empty<byte>());
+            var bytes = reply.bytes ?? Array.Empty<byte>();
+            if (_typedReplies.Remove(reply.request, out var onReply))
+            {
+                onReply?.Invoke(bytes);
+            }
+            else
+            {
+                _game.OnReply(reply.request, bytes);
+            }
+        }
+
+        private void OnTyped(TypedMessage message)
+        {
+            if (message.type != null && _messages.TryGetValue(message.type, out var handler))
+            {
+                handler(message.bytes ?? Array.Empty<byte>());
+                return;
+            }
+
+            Log(LogLevel.Error, $"Host sent a message '{message.type}' that the game has no handler for");
+            End(NetClientState.Disconnected);
         }
 
         // A message without its list is ignored.
@@ -620,6 +716,7 @@ namespace Artmann.Net
             SnapshotQueueUpdates = 0;
             _joinParts.Clear();
             _sentAt.Clear();
+            _typedReplies.Clear();
             _held.Clear();
             _sinceHostFrame = 0f;
             IsHostSilent = false;

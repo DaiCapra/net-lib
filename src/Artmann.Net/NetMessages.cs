@@ -6,7 +6,7 @@ namespace Artmann.Net
     // client must match. What the game sends inside them is the game's to version, in its fingerprint.
     public static class NetProtocol
     {
-        public const int Version = 17;
+        public const int Version = 18;
 
         // The rest are the defaults of NetLimits.
 
@@ -68,6 +68,9 @@ namespace Artmann.Net
 
         // Host to client, in place of an update with nothing in it: the host is still there.
         Idle = 24,
+
+        // Either way: the game's own message sent as one of its types, under the type's name.
+        Typed = 25,
     }
 
     public enum NetRefusal
@@ -153,6 +156,10 @@ namespace Artmann.Net
     {
         [Key(0)] public uint request;
         [Key(1)] public byte[] bytes;
+
+        // The name of the command's type when it was sent as one (ClientSession.Send<T>): the bytes are the
+        // codec's, and the host gives the command to that type's handler. Null for the game's own bytes.
+        [Key(2)] public string type;
     }
 
     // The host game's answer to the command sent as this request.
@@ -160,6 +167,14 @@ namespace Artmann.Net
     public class ReplyMessage
     {
         [Key(0)] public uint request;
+        [Key(1)] public byte[] bytes;
+    }
+
+    // The game's own message sent as one of its types: the type's name and the codec's bytes.
+    [MessagePackObject]
+    public class TypedMessage
+    {
+        [Key(0)] public string type;
         [Key(1)] public byte[] bytes;
     }
 

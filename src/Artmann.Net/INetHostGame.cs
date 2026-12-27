@@ -18,12 +18,19 @@ namespace Artmann.Net
         // What changed since this player's last update. Null for nothing. A throw closes this player's link.
         byte[]? WriteUpdate(int playerId);
 
-        // A player wants something. Answer with HostSession.Reply and the same request number, also when the
-        // command can't be read. The player id is the connection's, never the client's word. Only from players
-        // the world went to, and so is OnMessage.
-        void OnCommand(int playerId, uint request, byte[] command);
+        // A player wants something, sent as the game's own bytes. Answer with HostSession.Reply and the same
+        // request number, also when the command can't be read. The player id is the connection's, never the
+        // client's word. Only from players the world went to, and so is OnMessage. A command sent as a type
+        // goes to that type's handler instead (HostSession.OnCommand<T>), and so a game with only those has no
+        // need of this one.
+        void OnCommand(int playerId, uint request, byte[] command)
+        {
+        }
 
-        // Anything else a player's game sent (ClientSession.SendMessage).
-        void OnMessage(int playerId, byte[] message);
+        // Anything else a player's game sent as its own bytes (ClientSession.SendMessage). A message sent as a
+        // type goes to that type's handler (HostSession.OnMessage<T>).
+        void OnMessage(int playerId, byte[] message)
+        {
+        }
     }
 }
