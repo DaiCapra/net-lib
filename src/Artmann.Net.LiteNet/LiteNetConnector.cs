@@ -25,12 +25,12 @@ namespace Artmann.Net.LiteNet
         private bool _closed;
         private bool _isStopping;
 
-        // The key must be the listener's. limits: null keeps the defaults.
-        public LiteNetConnector(string key, NetLimits limits = null)
+        // The key must be the listener's. limits: null keeps the defaults. extraMessageBytes: see LiteNetListener.
+        public LiteNetConnector(string key, NetLimits limits = null, int extraMessageBytes = 0)
             : base(limits ??= new NetLimits())
         {
             _key = key;
-            _stripes = new ChannelStripes(limits.maxHostMessageBytes, limits.maxSnapshotBytes);
+            _stripes = new ChannelStripes(limits.maxHostMessageBytes + extraMessageBytes, limits.maxSnapshotBytes);
         }
 
         public bool IsConnected => !_closed;

@@ -10,14 +10,17 @@ namespace Artmann.Net.LiteNet
         private readonly Dictionary<int, LiteNetPeerTransport> _links = new();
         private readonly string _key;
         private readonly NetLimits _limits;
+        private readonly int _extraMessageBytes;
 
         // The key is the game's own word: a connector with another one is turned away, as are other programs on the port.
-        // limits: null keeps the defaults.
-        public LiteNetListener(string key, NetLimits limits = null)
+        // limits: null keeps the defaults. extraMessageBytes: what a message may be over them, for a link that wraps
+        // this one and makes messages longer (SecureTransport.Overhead).
+        public LiteNetListener(string key, NetLimits limits = null, int extraMessageBytes = 0)
             : base(limits ??= new NetLimits())
         {
             _key = key;
             _limits = limits;
+            _extraMessageBytes = extraMessageBytes;
         }
 
         // Makes every listener local only, whatever Start is asked for. Test runs set it: a test
@@ -106,7 +109,7 @@ namespace Artmann.Net.LiteNet
 
         protected override void OnPeerConnected(NetPeer peer)
         {
-            var link = new LiteNetPeerTransport(peer, _limits.maxClientMessageBytes, _limits.maxSnapshotBytes);
+            var link = new LiteNetPeerTransport(peer, _limits.maxClientMessageBytes + _extraMessageBytes, _limits.maxSnapshotBytes);
             _links[peer.Id] = link;
             _accepted.Enqueue(link);
         }

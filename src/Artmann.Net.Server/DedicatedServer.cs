@@ -139,7 +139,7 @@ namespace Artmann.Net.Server
         public void Listen(bool localOnly = false)
         {
             var config = _setup.config;
-            var listener = new LiteNetListener(_setup.id);
+            var listener = new LiteNetListener(_setup.id, extraMessageBytes: SecureTransport.Overhead);
             if (!listener.Start(config.port, localOnly))
             {
                 listener.Stop();
@@ -147,7 +147,7 @@ namespace Artmann.Net.Server
             }
 
             _listener = listener;
-            _game.Session.Listen(listener, new NetHostSettings
+            _game.Session.Listen(new SecureListener(listener, _setup.key), new NetHostSettings
             {
                 maxPlayers = config.maxPlayers,
                 maxWorldUploads = config.maxWorldUploads,
@@ -160,6 +160,7 @@ namespace Artmann.Net.Server
             });
 
             _logger.Log(LogLevel.Info, $"Listening on UDP port {Port}. Players join with this machine's address and the port.");
+            _logger.Log(LogLevel.Info, $"The server's key is {_setup.key.Fingerprint}. Players' games remember it, and won't join a server with another one.");
             if (string.IsNullOrEmpty(config.password))
             {
                 _logger.Log(LogLevel.Info, "No password: anyone with the address can join.");

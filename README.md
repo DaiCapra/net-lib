@@ -279,3 +279,35 @@ For larger worlds, `Replicator` also supports tables whose rows are sent part by
 
 - **Steam:** swap in `SteamListener` and `SteamConnector` for the LiteNet ones. A host can accept both transports at once through `CompositeListener`.
 - **Dedicated server:** implement `IServerGame` and run it with `ServerProgram`. This provides a console with built-in commands (`status`, `players`, `kick`, `ban`, `promote`, `stop`) alongside your own, a ban list, admins, a save on shutdown, and a command line for controlling a running server.
+
+## Encryption
+
+A dedicated server encrypts every connection, and clients must too. With `ServerProgram` there is nothing to set up: the server's key is made on the first run and kept in `server.key` in the data folder. Keep that file secret, and take it along when you move the server, because players' games refuse a server whose key has changed. A game that builds its own `ServerSetup` sets `key = ServerKeyFile.Load(folder)`.
+
+The client wraps its link and remembers the server's key:
+
+```csharp
+var known = new KnownServers(Path.Combine(saveFolder, "servers.json"));
+var address = "play.example.com:7777";
+
+var connector = new LiteNetConnector("my-game", extraMessageBytes: SecureTransport.Overhead);
+connector.Connect("play.example.com", 7777);
+var link = SecureTransport.Client(connector, known.KeyOf(address));   // null the first time: takes any key
+client.Connect(link, name: "Bob");
+
+// Each frame, after client.Update:
+if (link.IsSecured && known.KeyOf(address) == null)
+{
+    known.Remember(address, link.ServerKey);
+}
+
+// Once client.State is Disconnected:
+if (link.IsServerKeyWrong)
+{
+    // Not the server from last time. Warn the player; known.Forget(address) accepts the new key.
+}
+```
+
+The first connect to a server trusts the key it shows. The server logs a short fingerprint of its key at start, and `SecureKey.FingerprintOf(link.ServerKey)` gives the same digits for a player to compare. A player-hosted game can encrypt its UDP links the same way with `SecureListener`. Steam links are encrypted by Steam.
+
+When a server promotes a player, the player's game makes a key pair. `AdminChanged` gives your game the private key (`NetAdminState.key`): store it per server, keep it secret, and pass it to `LoginAdminKey` on later joins. The server only ever gets the public key. Every login is tied to the encrypted connection it is made on, so a wrapper around an `ITransport` must forward its `ChannelBinding`.

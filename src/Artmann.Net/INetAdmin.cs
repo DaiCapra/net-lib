@@ -6,8 +6,13 @@ namespace Artmann.Net
     {
         NetAdminReply Run(int playerId, string command, string argument);
 
-        // Keys handed to promoted players (HostSession.GrantAdmin). One of them logs a player in.
+        // The public keys of promoted players (KeyGiven). Whoever has the private key of one can log in.
         IReadOnlyList<byte[]> Keys { get; }
+
+        // The game of a player who was promoted (HostSession.GrantAdmin) made a key pair, and this is the public key:
+        // add it to Keys, and keep it for later sessions. It takes the place of the one the player had, which
+        // HostSession.AdminKeyOf still gives here. False when it could not be kept: the player keeps the old one.
+        bool KeyGiven(int playerId, byte[] publicKey);
     }
 
     public struct NetAdminReply

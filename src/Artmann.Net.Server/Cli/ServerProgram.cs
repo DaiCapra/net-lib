@@ -15,7 +15,7 @@ namespace Artmann.Net.Server
 
         private readonly Option<string> _data = new("--data")
         {
-            Description = "The server's folder: server.json, bans.json, admins.json, saves and logs.",
+            Description = "The server's folder: server.json, bans.json, admins.json, server.key, saves and logs.",
             Recursive = true,
             DefaultValueFactory = _ => Path.Combine(AppContext.BaseDirectory, "data"),
         };
@@ -55,7 +55,7 @@ namespace Artmann.Net.Server
             }
 
             var config = new Command("config", "The server's config files.");
-            var check = new Command("check", "Checks server.json, bans.json and admins.json without starting.");
+            var check = new Command("check", "Checks server.json, bans.json, admins.json and server.key without starting.");
             check.SetAction(result => CheckConfig(Folder(result)));
             config.Subcommands.Add(check);
             root.Subcommands.Add(config);
@@ -112,6 +112,7 @@ namespace Artmann.Net.Server
                     config = config,
                     bans = BanFile.Load(folder),
                     admins = AdminFile.Load(folder),
+                    key = ServerKeyFile.Load(folder),
                 };
                 ShowTitle(config);
                 return run(setup, config) ? Success : Failure;
@@ -145,6 +146,7 @@ namespace Artmann.Net.Server
             {
                 var bans = BanFile.Load(folder);
                 var admins = AdminFile.Load(folder);
+                ServerKeyFile.Check(folder);
                 if (!File.Exists(Path.Combine(folder, ServerConfigFile.FileName)))
                 {
                     Console.WriteLine($"No {ServerConfigFile.FileName} in {folder} yet. The first run writes it with the defaults.");

@@ -4,14 +4,23 @@ namespace Artmann.Net.Tests
     // login asked for is the one that is answered.
     public class AdminLoginTests : SessionTestBase, ILogger
     {
-        private static readonly byte[] KnownKey = { 1, 2, 3, 4 };
-        private static readonly byte[] UnknownKey = { 9, 9, 9, 9 };
+        private static readonly (byte[] privateKey, byte[] publicKey) Known = new PasswordProof().NewAdminKeys();
+        private static readonly byte[] KnownKey = Known.privateKey;
+        private static readonly byte[] UnknownKey = new PasswordProof().NewAdminKeys().privateKey;
 
+        private readonly KeyAdmin _admin = new();
         private readonly List<string> _lines = new();
 
         protected override ILogger Logger => this;
         protected override string AdminPassword => "boss";
-        protected override INetAdmin Admin => new KeyAdmin();
+        protected override INetAdmin Admin => _admin;
+
+        [SetUp]
+        public void KnowTheKey()
+        {
+            _admin.keys.Clear();
+            _admin.keys.Add(Known.publicKey);
+        }
 
         [Test]
         public void Password_Replaces_A_Key_Still_Waiting_For_The_Challenge()
@@ -126,7 +135,7 @@ namespace Artmann.Net.Tests
 
             if (promotes)
             {
-                host.GrantAdmin(client.session.PlayerId, KnownKey);
+                host.GrantAdmin(client.session.PlayerId);
             }
             else
             {
@@ -151,7 +160,7 @@ namespace Artmann.Net.Tests
 
             client.session.LoginAdminKey(KnownKey);
             Frames(5);
-            Assert.That(host.AdminKeyOf(playerId), Is.EqualTo(KnownKey));
+            Assert.That(host.AdminKeyOf(playerId), Is.EqualTo(Known.publicKey));
 
             client.session.Disconnect();
             Frames(2);
@@ -159,12 +168,14 @@ namespace Artmann.Net.Tests
         }
 
         [Test]
-        public void Key_Of_An_Admin_Is_The_One_They_Were_Given_Until_Revoked()
+        public void Key_Of_An_Admin_Is_The_One_They_Gave_Until_Revoked()
         {
             var playerId = Join().session.PlayerId;
 
-            host.GrantAdmin(playerId, KnownKey);
-            Assert.That(host.AdminKeyOf(playerId), Is.EqualTo(KnownKey));
+            host.GrantAdmin(playerId);
+            Assert.That(host.AdminKeyOf(playerId), Is.Null);
+            Frames(2);
+            Assert.That(host.AdminKeyOf(playerId), Is.Not.Null.And.EqualTo(_admin.keys.Last()));
 
             host.RevokeAdmin(playerId);
             Assert.That(host.AdminKeyOf(playerId), Is.Null);
@@ -199,7 +210,7 @@ namespace Artmann.Net.Tests
         public void Admin_Command_Is_Logged_On_One_Line_And_Cut()
         {
             var client = Join();
-            host.GrantAdmin(client.session.PlayerId, KnownKey);
+            host.GrantAdmin(client.session.PlayerId);
             _lines.Clear();
 
             client.session.SendAdminCommand("say", "a\nb" + new string('c', 1000));
@@ -229,7 +240,10 @@ namespace Artmann.Net.Tests
             var challenge = frames.Decode<ChallengeMessage>(Received(link, NetMessageKind.AdminChallenge).Single());
 
             var key = proof.AdminKeyOf(AdminPassword, challenge.salt);
-            var login = new AdminLoginMessage { proof = proof.ProofOf(key, challenge.nonce), isKey = isSentAsKey };
+            var login = new AdminLoginMessage
+            {
+                proof = proof.AdminProofOf(key, challenge.nonce, null), isKey = isSentAsKey, publicKey = Known.publicKey,
+            };
             link.Send(frames.EncodePlain(NetMessageKind.AdminLogin, login));
             Frames(2);
 
@@ -247,16 +261,6 @@ namespace Artmann.Net.Tests
                 answers.Add($"{login} {state.isAdmin}");
             };
             return answers;
-        }
-
-        private class KeyAdmin : INetAdmin
-        {
-            public IReadOnlyList<byte[]> Keys => new[] { KnownKey };
-
-            public NetAdminReply Run(int playerId, string command, string argument)
-            {
-                return default;
-            }
         }
     }
 }

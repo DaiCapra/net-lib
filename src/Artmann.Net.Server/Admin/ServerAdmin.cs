@@ -16,7 +16,6 @@ namespace Artmann.Net.Server
         private readonly Func<int> _port;
         private readonly ILogger _logger;
 
-        private readonly PasswordProof _passwordProof = new();
         private readonly Stopwatch _uptime = Stopwatch.StartNew();
 
         // The port is asked for on each 'status': the server listens later.
@@ -93,7 +92,7 @@ namespace Artmann.Net.Server
                 "kick" => OnPlayer(who, Kick),
                 "ban" => ChangeFile(command, () => OnPlayer(who, Ban)),
                 "unban" => ChangeFile(command, () => Unban(who)),
-                "promote" => ChangeFile(command, () => OnPlayer(who, Promote)),
+                "promote" => OnPlayer(who, Promote),
                 "demote" => ChangeFile(command, () => Demote(who)),
                 "admins" => Admins(),
                 AdminCommands.Stop => Stop(),
@@ -164,11 +163,31 @@ namespace Artmann.Net.Server
                 return AdminResult.Refused($"Player {player.id} has no name, so they can't be promoted.");
             }
 
-            // One key for each player: an older one, also from an earlier join, goes.
-            var key = _passwordProof.NewAdminKey();
-            _setup.admins.Replace(_session.AdminKeyOf(player.id) ?? key, player.name, key);
-            _session.GrantAdmin(player.id, key);
+            _session.GrantAdmin(player.id);
             return AdminResult.Done($"{player.name} is admin, on later joins too.");
+        }
+
+        // The game of the player just promoted made its key. One key for each player: an older one, also from an earlier
+        // join, goes. Called while the session reads the player's frame, where an exception would close their link.
+        public bool KeyGiven(int playerId, byte[] publicKey)
+        {
+            // The game can promote a player without a name, and the file would be refused at the next start.
+            var name = _session.FindPlayer(playerId)?.name;
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                return false;
+            }
+
+            try
+            {
+                _setup.admins.Replace(_session.AdminKeyOf(playerId) ?? publicKey, name, publicKey);
+                return true;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                _logger.Log(LogLevel.Error, $"{name} is admin only until they leave: {AdminFile.FileName} can't be written ({e.Message}).");
+                return false;
+            }
         }
 
         // A player on now, or a promoted name. The first loses their own key only: names aren't unique. Whoever is on

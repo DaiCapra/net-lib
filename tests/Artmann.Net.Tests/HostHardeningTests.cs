@@ -200,7 +200,8 @@ namespace Artmann.Net.Tests
         private void SendHello(ITransport link, ChallengeMessage challenge, string password, string name = "Hardening")
         {
             var proof = new PasswordProof();
-            link.Send(frames.EncodePlain(NetMessageKind.Hello, Hello(name, proof.ProofOf(proof.KeyOf(password, challenge.salt), challenge.nonce))));
+            var key = proof.KeyOf(password, challenge.salt);
+            link.Send(frames.EncodePlain(NetMessageKind.Hello, Hello(name, proof.JoinProofOf(key, challenge.nonce, link.ChannelBinding))));
         }
 
         private ChallengeMessage ReadChallenge(ITransport link)

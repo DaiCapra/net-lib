@@ -425,19 +425,36 @@ namespace Artmann.Net
             IsInLobby = false;
         }
 
-        // The server promoted this player. The key goes to them to log in with next time.
-        public void GrantAdmin(int playerId, byte[] key)
+        // The server promoted this player. Their game makes a key pair to log in with next time, and sends the public
+        // key (INetAdmin.KeyGiven).
+        public void GrantAdmin(int playerId)
         {
-            SetAdmin(FindPeer(playerId), true, key);
+            var peer = FindPeer(playerId);
+            if (peer == null)
+            {
+                return;
+            }
+
+            // Without an INetAdmin no key can log in.
+            peer.isKeyAsked = _settings.admin != null;
+            SetAdmin(peer, true, keyAsk: peer.isKeyAsked ? ++peer.keyAsk : 0);
         }
 
         public void RevokeAdmin(int playerId)
         {
-            SetAdmin(FindPeer(playerId), false, null);
+            var peer = FindPeer(playerId);
+            if (peer == null)
+            {
+                return;
+            }
+
+            peer.adminKey = null;
+            peer.isKeyAsked = false;
+            SetAdmin(peer, false);
         }
 
-        // The key this player logged in with, or was given by GrantAdmin. Null when they are no admin, are one
-        // by the password alone, or aren't here.
+        // The public key this player logged in with, or gave after GrantAdmin: a moment after it, so until then it is
+        // the one from before. Null when they are no admin, are one by the password alone, or aren't here.
         public byte[]? AdminKeyOf(int playerId)
         {
             return FindPeer(playerId)?.adminKey;
@@ -539,27 +556,21 @@ namespace Artmann.Net
                 case NetMessageKind.AdminLogin:
                     HandleAdminLogin(peer, frame);
                     break;
+                case NetMessageKind.AdminKey:
+                    HandleAdminKey(peer, frame);
+                    break;
                 case NetMessageKind.AdminCommand:
                     HandleAdminCommand(peer, frame);
                     break;
             }
         }
 
-        private void SetAdmin(HostPeer peer, bool isAdmin, byte[] key, bool isLoginAnswer = false)
+        // keyAsk: 0 asks for no key.
+        private void SetAdmin(HostPeer peer, bool isAdmin, bool isLoginAnswer = false, int keyAsk = 0)
         {
-            if (peer?.player == null)
-            {
-                return;
-            }
-
             peer.player.isAdmin = isAdmin;
-            if (!isLoginAnswer)
-            {
-                peer.adminKey = key;
-            }
-
             _playersChanged = true;
-            Send(peer, _frames.Encode(NetMessageKind.AdminState, new AdminStateMessage { isAdmin = isAdmin, key = key, isLoginAnswer = isLoginAnswer }));
+            Send(peer, _frames.Encode(NetMessageKind.AdminState, new AdminStateMessage { isAdmin = isAdmin, isLoginAnswer = isLoginAnswer, keyAsk = keyAsk }));
         }
 
         private void SendChallenge(HostPeer peer, NetMessageKind kind)
@@ -576,18 +587,18 @@ namespace Artmann.Net
             peer.nonce = null;
 
             var address = peer.link.Address;
+            var binding = peer.link.ChannelBinding;
             var canCheck = _settings.admin != null && nonce != null && login?.proof != null;
             var isRight = false;
             if (canCheck && login.isKey)
             {
                 // A key can't be guessed, so a wrong one (the server no longer takes it) costs nothing.
-                var key = _passwords.FindAdminKey(login.proof, nonce);
-                isRight = key != null;
-                peer.adminKey = key ?? peer.adminKey;
+                isRight = _passwords.IsAdminKey(login.publicKey, login.proof, nonce, binding);
+                peer.adminKey = isRight ? login.publicKey : peer.adminKey;
             }
             else if (canCheck && !_passwords.IsCoolingDown(address, isAdmin: true))
             {
-                isRight = _passwords.IsAdminPassword(login.proof, nonce);
+                isRight = _passwords.IsAdminPassword(login.proof, nonce, binding);
                 if (!isRight)
                 {
                     _passwords.StartCooldown(address, isAdmin: true);
@@ -601,7 +612,31 @@ namespace Artmann.Net
             }
 
             // A login that failed or couldn't be checked never demotes: the player keeps what they had.
-            SetAdmin(peer, isRight || peer.player.isAdmin, null, isLoginAnswer: true);
+            SetAdmin(peer, isRight || peer.player.isAdmin, isLoginAnswer: true);
+        }
+
+        // Once for each promotion, and only for the last one: that key is the one the player's game kept.
+        private void HandleAdminKey(HostPeer peer, byte[] frame)
+        {
+            var message = _frames.DecodePlain<AdminKeyMessage>(frame);
+            if (!peer.isKeyAsked || message?.ask != peer.keyAsk)
+            {
+                return;
+            }
+
+            peer.isKeyAsked = false;
+            var key = message.publicKey;
+            if (!_passwords.IsNewAdminKey(key))
+            {
+                Log(LogLevel.Warn, $"{peer.player.name} sent no usable admin key");
+                return;
+            }
+
+            // The admin can revoke from inside.
+            if (_settings.admin.KeyGiven(peer.player.id, key) && peer.player.isAdmin)
+            {
+                peer.adminKey = key;
+            }
         }
 
         private void HandleAdminCommand(HostPeer peer, byte[] frame)
@@ -894,8 +929,8 @@ namespace Artmann.Net
                 return NetRefusal.VersionMismatch;
             }
 
-            // The proof answers this peer's own nonce, so one recorded on another link fails.
-            if (!_passwords.CanJoin(hello.proof, peer.nonce))
+            // The proof answers this peer's own nonce on its own link, so one from another link fails.
+            if (!_passwords.CanJoin(hello.proof, peer.nonce, peer.link.ChannelBinding))
             {
                 return NetRefusal.WrongPassword;
             }

@@ -23,7 +23,9 @@ namespace Artmann.Net
     {
         public bool isAdmin;
 
-        // The server promoted this player: keep it to log in next time (LoginAdminKey).
+        // The server promoted this player: the private key made here for it, to keep and log in with next time
+        // (LoginAdminKey), in place of an older one. A secret that never leaves the player's machine: the server has
+        // the public key.
         public byte[] key;
 
         // The answer to LoginAdminKey.
@@ -342,7 +344,8 @@ namespace Artmann.Net
             AskAdminChallenge();
         }
 
-        // With the key the server gave when it promoted this player (NetAdminState.key).
+        // With the private key kept since the server promoted this player (NetAdminState.key). The key itself never
+        // goes out. One that can't be read, such as an older version's, is refused like one the server doesn't know.
         public void LoginAdminKey(byte[] key)
         {
             if (_link == null || key == null)
@@ -505,8 +508,15 @@ namespace Artmann.Net
                 return;
             }
 
+            if (!_passwordProof.IsNonce(challenge.nonce))
+            {
+                Log(LogLevel.Error, "Host sent an invalid challenge");
+                End(NetClientState.Disconnected);
+                return;
+            }
+
             var key = _passwordProof.KeyOf(_password, challenge.salt);
-            _hello.proof = _passwordProof.ProofOf(key, challenge.nonce);
+            _hello.proof = _passwordProof.JoinProofOf(key, challenge.nonce, _link.ChannelBinding);
             _hello.fingerprint = _game.Fingerprint();
             Send(NetMessageKind.Hello, _hello);
             _hello = null;
@@ -522,18 +532,45 @@ namespace Artmann.Net
             }
 
             _isAdminChallengeAsked = false;
-            var key = _adminLoginKey ?? _passwordProof.AdminKeyOf(_adminPassword, challenge.salt);
-            _sentLogin = _adminLoginKey != null ? AdminLogin.Key : AdminLogin.Password;
+            var password = _adminPassword;
+            var privateKey = _adminLoginKey;
             _adminPassword = null;
             _adminLoginKey = null;
-            var proof = _passwordProof.ProofOf(key, challenge.nonce);
-            Send(NetMessageKind.AdminLogin, new AdminLoginMessage { proof = proof, isKey = _sentLogin == AdminLogin.Key });
+            _sentLogin = privateKey != null ? AdminLogin.Key : AdminLogin.Password;
+            if (!_passwordProof.IsNonce(challenge.nonce))
+            {
+                // Not answered, so the host won't either: the login failed.
+                Log(LogLevel.Error, "Host sent an invalid admin challenge");
+                OnAdminState(new AdminStateMessage { isAdmin = IsAdmin, isLoginAnswer = true });
+                return;
+            }
+
+            Send(NetMessageKind.AdminLogin, privateKey != null ? KeyLogin(privateKey, challenge) : PasswordLogin(password, challenge));
+        }
+
+        private AdminLoginMessage PasswordLogin(string password, ChallengeMessage challenge)
+        {
+            var key = _passwordProof.AdminKeyOf(password, challenge.salt);
+            return new AdminLoginMessage { proof = _passwordProof.AdminProofOf(key, challenge.nonce, _link.ChannelBinding) };
+        }
+
+        // A key that can't be read goes without a proof: the host refuses it, and the game hears that as ever.
+        private AdminLoginMessage KeyLogin(byte[] privateKey, ChallengeMessage challenge)
+        {
+            _passwordProof.TrySignAdmin(privateKey, challenge.nonce, _link.ChannelBinding, out var publicKey, out var signature);
+            return new AdminLoginMessage { proof = signature, isKey = true, publicKey = publicKey };
         }
 
         private void OnAdminState(AdminStateMessage state)
         {
             IsAdmin = state.isAdmin;
-            var change = new NetAdminState { isAdmin = IsAdmin, key = state.key };
+            var change = new NetAdminState { isAdmin = IsAdmin };
+            if (state.isAdmin && state.keyAsk != 0)
+            {
+                var (privateKey, publicKey) = _passwordProof.NewAdminKeys();
+                change.key = privateKey;
+                Send(NetMessageKind.AdminKey, new AdminKeyMessage { ask = state.keyAsk, publicKey = publicKey });
+            }
 
             // A promotion or demotion can come while a login waits for its answer, and is not that answer.
             if (state.isLoginAnswer)

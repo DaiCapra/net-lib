@@ -3,15 +3,15 @@ using System.Text.Json.Serialization;
 
 namespace Artmann.Net.Server
 {
-    // admins.json: players promoted to admin, each with the key their game keeps for this
-    // server. A key logs its player in on every join. Written on every change; no file until
-    // the first promotion. Read at the start only: a hand edit made while the server runs is
-    // lost with the next change.
+    // admins.json: players promoted to admin, each with the public key of the pair their game
+    // made for this server. The private key, which only their game has, logs them in on every
+    // join. Written on every change; no file until the first promotion. Read at the start only:
+    // a hand edit made while the server runs is lost with the next change.
     public class AdminFile
     {
         public const string FileName = "admins.json";
 
-        private static readonly int KeyLength = new PasswordProof().NewAdminKey().Length;
+        private static readonly PasswordProof Proof = new();
 
         private readonly string _path;
         private readonly Contents _contents;
@@ -57,11 +57,17 @@ namespace Artmann.Net.Server
                 throw new FormatException("an admin entry must be { \"name\": ..., \"key\": ... }");
             }
 
-            // Anyone could log in with an empty key, and guess a short one.
-            if (Convert.FromBase64String(entry.key).Length != KeyLength)
+            if (!IsPublicKey(entry.key))
             {
-                throw new FormatException($"the key of '{entry.name}' is not one the server made. Remove the entry and promote the player again.");
+                throw new FormatException($"the key of '{entry.name}' is not a player's public key. " +
+                                          "Entries from an older version can't be used: remove them and promote the players again.");
             }
+        }
+
+        private static bool IsPublicKey(string text)
+        {
+            var bytes = new byte[text.Length];
+            return Convert.TryFromBase64String(text, bytes, out var count) && Proof.IsPublicKey(bytes[..count]);
         }
 
         // Entries are told apart by key: names aren't unique, so another player with the same
@@ -147,7 +153,7 @@ namespace Artmann.Net.Server
         // The player's name when promoted, for the owner to read and for demote.
         public string name;
 
-        // Base64. Whoever has it is admin on this server.
+        // The player's public key, in base64. Not a secret: only the private key logs in.
         public string key;
     }
 }

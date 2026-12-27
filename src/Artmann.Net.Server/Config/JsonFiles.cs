@@ -46,11 +46,16 @@ namespace Artmann.Net.Server
             return string.IsNullOrWhiteSpace(text) ? null : FromText<T>(text);
         }
 
-        // Next to the old file first, then swapped in: a crash mid-write never leaves half a file. On the disk before
-        // the swap, or a power cut could leave an empty one.
         public static void Write(string path, object value)
         {
-            var bytes = Encoding.UTF8.GetBytes(ToText(value));
+            WriteText(path, ToText(value));
+        }
+
+        // Next to the old file first, then swapped in: a crash mid-write never leaves half a file. On the disk before
+        // the swap, or a power cut could leave an empty one.
+        public static void WriteText(string path, string text)
+        {
+            var bytes = Encoding.UTF8.GetBytes(text);
             var temp = path + ".tmp";
             File.Delete(temp);
             using (var stream = new FileStream(temp, NewFileOptions()))
@@ -67,7 +72,7 @@ namespace Artmann.Net.Server
             File.Move(temp, path, overwrite: true);
         }
 
-        // The files hold passwords and admin keys: a new one is for the server's user only.
+        // The files hold passwords, admin keys and the server's own key: a new one is for the server's user only.
         private static FileStreamOptions NewFileOptions()
         {
             var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write };

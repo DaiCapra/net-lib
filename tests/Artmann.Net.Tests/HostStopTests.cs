@@ -37,6 +37,7 @@ namespace Artmann.Net.Tests
         [TestCase(nameof(INetHostGame.WriteSnapshot))]
         [TestCase(nameof(INetHostGame.WriteUpdate))]
         [TestCase(nameof(INetAdmin.Run))]
+        [TestCase(nameof(INetAdmin.KeyGiven))]
         [TestCase(nameof(HostSession.PlayerJoined))]
         [TestCase(nameof(HostSession.PlayerLeft))]
         [TestCase(nameof(HostSession.PlayersChanged))]
@@ -223,6 +224,12 @@ namespace Artmann.Net.Tests
             return new NetAdminReply { ok = true };
         }
 
+        public bool KeyGiven(int playerId, byte[] publicKey)
+        {
+            Called(nameof(KeyGiven));
+            return true;
+        }
+
         // One frame in which every callback comes: commands and messages, a player joining and one leaving.
         private List<Client> BusyFrame(string callback, Action action)
         {
@@ -233,7 +240,7 @@ namespace Artmann.Net.Tests
             Assert.That(joiner.session.State, Is.EqualTo(NetClientState.Connecting));
             host.Receive(0f);
             joiner.session.Update(0f);
-            host.GrantAdmin(first.session.PlayerId, new byte[] { 1 });
+            host.GrantAdmin(first.session.PlayerId);
 
             first.session.Send(1, new byte[] { 5 });
             first.session.SendMessage(new byte[] { 1 });

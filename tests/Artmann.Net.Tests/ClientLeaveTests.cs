@@ -14,7 +14,7 @@ namespace Artmann.Net.Tests
         private string _leaveAt;
 
         protected override string AdminPassword => "boss";
-        protected override INetAdmin Admin => new NoAdmin();
+        protected override INetAdmin Admin => new KeyAdmin();
 
         [SetUp]
         public void Record()
@@ -218,16 +218,6 @@ namespace Artmann.Net.Tests
             Assert.That(_session.State, Is.EqualTo(NetClientState.Idle));
             Assert.That(_calls, Is.EqualTo(new[] { nameof(_session.Disconnected) }));
             Assert.That(_errors, Is.Empty);
-        }
-
-        private class NoAdmin : INetAdmin
-        {
-            public IReadOnlyList<byte[]> Keys => Array.Empty<byte[]>();
-
-            public NetAdminReply Run(int playerId, string command, string argument)
-            {
-                return default;
-            }
         }
     }
 }

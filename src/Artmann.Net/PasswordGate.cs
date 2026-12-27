@@ -32,20 +32,27 @@ namespace Artmann.Net
             return _proof.NewRandom();
         }
 
-        public bool CanJoin(byte[] proof, byte[] nonce)
+        // binding, here and below: the ChannelBinding of the host's link to the player.
+        public bool CanJoin(byte[] proof, byte[] nonce, byte[]? binding)
         {
-            return _joinKey == null || Proves(proof, _joinKey, nonce);
+            return _joinKey == null || _proof.Matches(proof, _proof.JoinProofOf(_joinKey, nonce, binding));
         }
 
-        public bool IsAdminPassword(byte[] proof, byte[] nonce)
+        public bool IsAdminPassword(byte[] proof, byte[] nonce, byte[]? binding)
         {
-            return _adminKey != null && Proves(proof, _adminKey, nonce);
+            return _adminKey != null && _proof.Matches(proof, _proof.AdminProofOf(_adminKey, nonce, binding));
         }
 
-        // The key a promoted player kept and proves here, or null.
-        public byte[] FindAdminKey(byte[] proof, byte[] nonce)
+        // A promoted player has the private key of this public one. One signature to check, however many keys there are.
+        public bool IsAdminKey(byte[] publicKey, byte[] signature, byte[] nonce, byte[]? binding)
         {
-            return _settings.admin.Keys.FirstOrDefault(key => Proves(proof, key, nonce));
+            return IsPromoted(publicKey) && _proof.IsSignedByAdmin(publicKey, signature, nonce, binding);
+        }
+
+        // Another player's key would put their entry under this one's name.
+        public bool IsNewAdminKey(byte[] publicKey)
+        {
+            return _proof.IsPublicKey(publicKey) && !IsPromoted(publicKey);
         }
 
         public bool IsCoolingDown(string address, bool isAdmin)
@@ -72,9 +79,9 @@ namespace Artmann.Net
             }
         }
 
-        private bool Proves(byte[] proof, byte[] key, byte[] nonce)
+        private bool IsPromoted(byte[] publicKey)
         {
-            return _proof.Matches(proof, _proof.ProofOf(key, nonce));
+            return publicKey != null && _settings.admin.Keys.Any(key => key.AsSpan().SequenceEqual(publicKey));
         }
     }
 }

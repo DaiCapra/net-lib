@@ -3,8 +3,11 @@ namespace Artmann.Net.Server.Tests
     // bans.json and admins.json.
     public class ServerFilesTests : FolderTestBase
     {
-        private static readonly byte[] First = Enumerable.Repeat((byte)1, 32).ToArray();
-        private static readonly byte[] Second = Enumerable.Repeat((byte)2, 32).ToArray();
+        // The public key whose private key is 1, so the file with it is always the same.
+        private const string FirstText = "BGsX0fLhLEJH+Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT+NC4v4af5uO5+tKfA+eFivOM1drMV7Oy7ZAaDe/UfU=";
+
+        private static readonly byte[] First = Convert.FromBase64String(FirstText);
+        private static readonly byte[] Second = new PasswordProof().NewAdminKeys().publicKey;
 
         [Test]
         public void No_File_Bans_Nobody_And_Writes_Nothing()
@@ -131,7 +134,7 @@ namespace Artmann.Net.Server.Tests
             Assert.That(Lines(BanFile.FileName), Is.EqualTo(new[] { "{", "  \"addresses\": [", "    \"1.2.3.4\"", "  ]", "}" }));
             Assert.That(Lines(AdminFile.FileName), Is.EqualTo(new[]
             {
-                "{", "  \"admins\": [", "    {", "      \"name\": \"Zoë\",", "      \"key\": \"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\"", "    }", "  ]", "}",
+                "{", "  \"admins\": [", "    {", "      \"name\": \"Zoë\",", $"      \"key\": \"{FirstText}\"", "    }", "  ]", "}",
             }));
         }
 
@@ -177,14 +180,27 @@ namespace Artmann.Net.Server.Tests
         [TestCase("{ \"admins\": [ { \"name\": \"Sam\" } ] }")]
         [TestCase("{ \"admins\": [ { \"name\": \"Sam\", \"key\": \"\" } ] }")]
         [TestCase("{ \"admins\": [ { \"name\": \"Sam\", \"key\": \"AQID\" } ] }")]
-        [TestCase("{ \"admins\": [ { \"key\": \"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\" } ] }")]
-        [TestCase("{ \"admins\": [ { \"name\": \" \", \"key\": \"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\" } ] }")]
+        [TestCase("{ \"admins\": [ { \"key\": \"BGsX0fLhLEJH+Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT+NC4v4af5uO5+tKfA+eFivOM1drMV7Oy7ZAaDe/UfU=\" } ] }")]
+        [TestCase("{ \"admins\": [ { \"name\": \" \", \"key\": \"BGsX0fLhLEJH+Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT+NC4v4af5uO5+tKfA+eFivOM1drMV7Oy7ZAaDe/UfU=\" } ] }")]
         [TestCase("{ \"admin\": [] }")]
         public void Broken_Admin_File_Is_A_Config_Error(string text)
         {
             Write(AdminFile.FileName, text);
 
             Assert.That(() => AdminFile.Load(folder), Throws.InstanceOf<ServerConfigException>().With.Message.Contains(AdminFile.FileName));
+        }
+
+        // The 32 random bytes of older versions, what isn't base64, and a point off the curve.
+        [TestCase("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=")]
+        [TestCase("not base64")]
+        [TestCase("")]
+        [TestCase("BAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=")]
+        public void Admin_Key_Of_An_Older_Version_Is_Told_What_To_Do(string key)
+        {
+            Write(AdminFile.FileName, $"{{ \"admins\": [ {{ \"name\": \"Sam\", \"key\": \"{key}\" }} ] }}");
+
+            Assert.That(() => AdminFile.Load(folder), Throws.InstanceOf<ServerConfigException>()
+                .With.Message.Contains("'Sam'").And.Message.Contains("remove them and promote the players again"));
         }
 
         private void Write(string file, string text)

@@ -88,12 +88,12 @@ namespace Artmann.Net.Server.Tests
         public void Promoted_Player_Is_Admin_On_The_Next_Join()
         {
             var client = Join();
-            byte[] key = null;
-            client.AdminChanged += state => key = state.key;
-
-            Assert.That(Admin.Execute("promote", "Client").ok, Is.True);
-            Frames(() => client.IsAdmin);
+            var (key, publicKey) = Promoted(client, "Client");
             Assert.That(AdminFile.Load(folder).Admins.Single().name, Is.EqualTo("Client"));
+
+            // What the file holds can't log in, and is all it holds.
+            Assert.That(AdminFile.Load(folder).Keys.Single(), Is.EqualTo(publicKey));
+            Assert.That(new PasswordProof().TrySignAdmin(publicKey, new byte[16], null, out _, out _), Is.False);
 
             client.Disconnect();
             var again = Join();
@@ -104,9 +104,8 @@ namespace Artmann.Net.Server.Tests
         [Test]
         public void Promoting_Again_Is_One_Write()
         {
-            Join();
-            Admin.Execute("promote", "Client");
-            var oldKey = setup.admins.Keys.Single();
+            var client = Join();
+            var oldKey = Promoted(client, "Client").publicKey;
             var renames = new List<string>();
             var end = new ManualResetEventSlim();
             using var watcher = new FileSystemWatcher(folder);
@@ -120,7 +119,7 @@ namespace Artmann.Net.Server.Tests
             };
             watcher.EnableRaisingEvents = true;
 
-            Assert.That(Admin.Execute("promote", "Client").ok, Is.True);
+            Promoted(client, "Client");
 
             // Changes are told in order, so after this one every write has been.
             File.WriteAllText(Path.Combine(folder, "end"), "");
@@ -132,31 +131,66 @@ namespace Artmann.Net.Server.Tests
         [Test]
         public void Failed_Write_Of_A_Second_Promotion_Keeps_The_First()
         {
-            Join();
-            Admin.Execute("promote", "Client");
-            var key = setup.admins.Keys.Single();
+            var client = Join();
+            var key = Promoted(client, "Client").publicKey;
 
             // A folder where the new file is written first: the write fails, the old file stays.
             Directory.CreateDirectory(Path.Combine(folder, AdminFile.FileName + ".tmp"));
-            Assert.That(Admin.Execute("promote", "Client").ok, Is.False);
+            Assert.That(Admin.Execute("promote", "Client").ok, Is.True);
+            Frames(() => logger.lines.Any(line => line.StartsWith("Error") && line.Contains(AdminFile.FileName)));
 
+            Assert.That(client.State, Is.EqualTo(NetClientState.Joined));
             Assert.That(setup.admins.Keys.Single(), Is.EqualTo(key));
             Assert.That(AdminFile.Load(folder).Keys.Single(), Is.EqualTo(key));
+
+            // The entry is still theirs, so demote finds it.
+            Directory.Delete(Path.Combine(folder, AdminFile.FileName + ".tmp"));
+            Assert.That(Admin.Execute("demote", "Client").ok, Is.True);
+            Assert.That(AdminFile.Load(folder).Admins, Is.Empty);
+        }
+
+        // Nothing is written for a player who was demoted before their key came.
+        [Test]
+        public void Demotion_Right_After_The_Promotion_Leaves_No_Entry()
+        {
+            var client = Join();
+            var isDemoted = false;
+            byte[] key = null;
+            client.AdminChanged += state =>
+            {
+                key ??= state.key;
+                isDemoted |= !state.isAdmin;
+            };
+
+            Admin.Execute("promote", "Client");
+            Assert.That(Admin.Execute("demote", "Client").ok, Is.True);
+            Frames(() => isDemoted);
+            var isRefused = false;
+            client.AdminChanged += state => isRefused |= state.isKeyLogin && !state.isAdmin;
+            client.LoginAdminKey(key);
+            Frames(() => isRefused);
+
+            Assert.That(setup.admins.Admins, Is.Empty);
+        }
+
+        // The game can promote on its own, and the file would be refused at the next start.
+        [Test]
+        public void Key_Of_A_Player_Without_A_Name_Is_Not_Written()
+        {
+            var client = Join("");
+
+            Assert.That(Admin.KeyGiven(client.PlayerId, new PasswordProof().NewAdminKeys().publicKey), Is.False);
+
+            Assert.That(setup.admins.Admins, Is.Empty);
         }
 
         [Test]
         public void Demoted_Player_Loses_Admin_Now_And_Later()
         {
             var client = Join();
-            byte[] key = null;
             var isKeyRefused = false;
-            client.AdminChanged += state =>
-            {
-                key ??= state.key;
-                isKeyRefused |= state.isKeyLogin && !state.isAdmin;
-            };
-            Admin.Execute("promote", "Client");
-            Frames(() => client.IsAdmin);
+            client.AdminChanged += state => isKeyRefused |= state.isKeyLogin && !state.isAdmin;
+            var key = Promoted(client, "Client").privateKey;
 
             Assert.That(Admin.Execute("demote", "Client").ok, Is.True);
             Frames(() => !client.IsAdmin);
@@ -172,8 +206,8 @@ namespace Artmann.Net.Server.Tests
         public void Demote_Of_A_Renamed_Admin_Takes_Their_Key(string who)
         {
             var other = Join("Sam");
-            PromotedKey(other, "Sam");
-            var key = PromotedKey(Join("Bob"), "Bob");
+            Promoted(other, "Sam");
+            var key = Promoted(Join("Bob"), "Bob").privateKey;
             var renamed = Join("Bobby");
             renamed.LoginAdminKey(key);
             Frames(() => renamed.IsAdmin);
@@ -191,16 +225,16 @@ namespace Artmann.Net.Server.Tests
         public void Promoting_On_A_Later_Join_Replaces_The_Key()
         {
             var first = Join("Bob");
-            var key = PromotedKey(first, "Bob");
+            var (key, publicKey) = Promoted(first, "Bob");
             first.Disconnect();
             Frames(() => game.Session.Players.Count == 0);
             var again = Join("Bob");
             again.LoginAdminKey(key);
             Frames(() => again.IsAdmin);
 
-            var newKey = PromotedKey(again, "Bob");
+            var newKey = Promoted(again, "Bob").publicKey;
 
-            Assert.That(AdminFile.Load(folder).Keys.Single(), Is.EqualTo(newKey).And.Not.EqualTo(key));
+            Assert.That(AdminFile.Load(folder).Keys.Single(), Is.EqualTo(newKey).And.Not.EqualTo(publicKey));
         }
 
         // One is admin by the password: only the name tells their entry, and the other is on with theirs.
@@ -208,7 +242,7 @@ namespace Artmann.Net.Server.Tests
         public void Demote_Leaves_Another_Admin_Of_The_Same_Name()
         {
             var promoted = Join("Bob");
-            var key = PromotedKey(promoted, "Bob");
+            var key = Promoted(promoted, "Bob").publicKey;
             var byPassword = Join("bob");
             byPassword.LoginAdmin(AdminPassword);
             Frames(() => byPassword.IsAdmin);
@@ -334,14 +368,15 @@ namespace Artmann.Net.Server.Tests
             Assert.That(Admin.Run(1, command, null).ok, Is.EqualTo(isAllowed));
         }
 
-        // Promotes the player and gives the key their game got.
-        private byte[] PromotedKey(ClientSession client, string name)
+        // Promotes the player and gives the key their game made, and the public one, once the server has it.
+        private (byte[] privateKey, byte[] publicKey) Promoted(ClientSession client, string name)
         {
             byte[] key = null;
             client.AdminChanged += state => key = state.key ?? key;
+            var before = game.Session.AdminKeyOf(client.PlayerId);
             Assert.That(Admin.Execute("promote", name).ok, Is.True);
-            Frames(() => key != null);
-            return key;
+            Frames(() => key != null && game.Session.AdminKeyOf(client.PlayerId) != before);
+            return (key, game.Session.AdminKeyOf(client.PlayerId));
         }
 
         private ServerAdmin Admin => server.Admin;

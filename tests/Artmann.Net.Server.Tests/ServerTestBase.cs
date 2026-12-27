@@ -52,14 +52,31 @@ namespace Artmann.Net.Server.Tests
 
         protected ClientSession Join(string name = "Client")
         {
-            var link = new LiteNetConnector(Id);
-            link.Connect("127.0.0.1", server.Port);
-            var client = new ClientSession(new CounterGame());
-            client.Connect(link, new HelloMessage { protocol = NetProtocol.Version, name = name }, Password);
-            _clients.Add(client);
+            var client = Connect(OpenLink(), name);
             Frames(() => client.State is NetClientState.Ready or NetClientState.Refused);
             Assert.That(client.State, Is.EqualTo(NetClientState.Ready), $"refusal: {client.Refusal}");
             Assert.That(client.LoadWorld(), Is.True);
+            return client;
+        }
+
+        // Encrypted, as the server's players come. expectedServerKey: null takes any.
+        protected SecureTransport OpenLink(byte[] expectedServerKey = null)
+        {
+            return SecureTransport.Client(OpenPlainLink(), expectedServerKey);
+        }
+
+        protected LiteNetConnector OpenPlainLink()
+        {
+            var connector = new LiteNetConnector(Id, extraMessageBytes: SecureTransport.Overhead);
+            connector.Connect("127.0.0.1", server.Port);
+            return connector;
+        }
+
+        protected ClientSession Connect(ITransport link, string name = "Client")
+        {
+            var client = new ClientSession(new CounterGame());
+            client.Connect(link, new HelloMessage { protocol = NetProtocol.Version, name = name }, Password);
+            _clients.Add(client);
             return client;
         }
 

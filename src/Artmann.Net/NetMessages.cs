@@ -6,7 +6,7 @@ namespace Artmann.Net
     // client must match. What the game sends inside them is the game's to version, in its fingerprint.
     public static class NetProtocol
     {
-        public const int Version = 18;
+        public const int Version = 19;
 
         // The rest are the defaults of NetLimits.
 
@@ -55,7 +55,7 @@ namespace Artmann.Net
         AdminChallengeRequest = 17,
         AdminChallenge = 18,
 
-        // Client to host: the proof of the admin password. Host to client: AdminState.
+        // Client to host: the proof of the admin password or of a key. Host to client: AdminState.
         AdminLogin = 19,
         AdminState = 20,
 
@@ -71,6 +71,9 @@ namespace Artmann.Net
 
         // Either way: the game's own message sent as one of its types, under the type's name.
         Typed = 25,
+
+        // Client to host: the public key that an AdminState asked for.
+        AdminKey = 26,
     }
 
     public enum NetRefusal
@@ -88,7 +91,7 @@ namespace Artmann.Net
     [MessagePackObject]
     public class ChallengeMessage
     {
-        // Random per link.
+        // Random per link, and always as long (PasswordProof.IsNonce).
         [Key(0)] public byte[] nonce;
 
         // Random per hosted session.
@@ -197,11 +200,13 @@ namespace Artmann.Net
     [MessagePackObject]
     public class AdminLoginMessage
     {
+        // Of the typed password, or a signature by the key.
         [Key(0)] public byte[] proof;
 
-        // The proof is of a key the server gave (HostSession.GrantAdmin), not of the typed password. The host
-        // checks it against the keys only.
+        // The proof is a signature by the key of a promoted player, not of the typed password. The host checks it
+        // against publicKey only, and that one must be among the keys it has.
         [Key(1)] public bool isKey;
+        [Key(2)] public byte[] publicKey;
     }
 
     [MessagePackObject]
@@ -209,11 +214,21 @@ namespace Artmann.Net
     {
         [Key(0)] public bool isAdmin;
 
-        // Set when the server promoted this player: the key to log in with next time.
-        [Key(1)] public byte[] key;
+        // Key 1 was a secret for the player to log in with. The player's game makes its own now.
 
         // The answer to the player's AdminLogin. Not set when the host promoted or demoted by itself.
         [Key(2)] public bool isLoginAnswer;
+
+        // Not 0 when the server promoted this player: make a key pair, and answer with the public key and this number.
+        [Key(3)] public int keyAsk;
+    }
+
+    [MessagePackObject]
+    public class AdminKeyMessage
+    {
+        // The AdminState's: a key made for an earlier promotion is not the one the player's game kept.
+        [Key(0)] public int ask;
+        [Key(1)] public byte[] publicKey;
     }
 
     [MessagePackObject]

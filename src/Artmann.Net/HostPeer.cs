@@ -20,8 +20,12 @@ namespace Artmann.Net
         // Set in this frame: its seconds are from before, and don't count.
         public bool isCloseInNew = true;
 
-        // The key that made this player admin. Null without one: not an admin, or one by the password.
+        // The public key of this admin. Null without one: not an admin, or one by the password.
         public byte[] adminKey;
+
+        // The number of the last promotion that asked for a key, and whether its answer is still to come.
+        public int keyAsk;
+        public bool isKeyAsked;
 
         // The world went to this player, or was tried: updates follow.
         public bool hasWorld;

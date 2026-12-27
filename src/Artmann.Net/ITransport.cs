@@ -23,6 +23,12 @@ namespace Artmann.Net
 
         // The reason supplied by the far end, when it closed the link deliberately.
         NetDisconnectReason RemoteCloseReason { get; }
+
+        // Names this encrypted connection: no other has the same bytes, and both ends have them. Not a secret, since
+        // anyone who watches the wire can work them out: never a key, and no proof alone. Sign them together with a
+        // challenge, and the signature is good on this link only. Null on a link that isn't encrypted, or not yet.
+        byte[]? ChannelBinding => null;
+
         void Close(NetDisconnectReason reason = NetDisconnectReason.Unknown);
     }
 }
