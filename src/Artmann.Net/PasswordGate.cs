@@ -10,7 +10,7 @@ namespace Artmann.Net
         private readonly byte[] _joinKey;
         private readonly byte[] _adminKey;
 
-        // When each address may try again, on _clock. A wrong admin password keeps nobody from joining.
+        // When each address (NetAddress.KeyOf) may try again, on _clock. A wrong admin password keeps nobody from joining.
         private readonly Dictionary<(string address, bool isAdmin), double> _cooldowns = new();
         private double _clock;
 
@@ -25,7 +25,8 @@ namespace Artmann.Net
 
         public byte[] Salt { get; }
 
-        public bool HasAdminPassword => _adminKey != null;
+        // Someone can log in as admin here: with the password, or with the key of a promoted player.
+        public bool HasAdminLogin => _adminKey != null || _settings.admin?.Keys.Count > 0;
 
         public byte[] NewNonce()
         {

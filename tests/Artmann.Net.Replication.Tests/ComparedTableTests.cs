@@ -156,6 +156,75 @@ namespace Artmann.Net.Replication.Tests
             Assert.That(copy.Dump(), Is.EqualTo(rows.Dump()));
         }
 
+        // Row 3 was compared before the scan threw, and changes again before the next one.
+        [TestCase(false)]
+        [TestCase(true)]
+        public void Touch_After_A_Scan_That_Threw_Is_Compared_By_The_Next(bool isThrowingAgain)
+        {
+            var rows = new PartRows();
+            var copy = new PartRows();
+            foreach (var each in new[] { rows, copy })
+            {
+                each.Set(3, "a", "0");
+                each.Set(4, "bad", "0");
+            }
+
+            var host = new Replicator();
+            var client = new Replicator();
+            var table = host.AddCompared("things", rows, sweep: 0);
+            client.AddCompared("things", copy);
+            client.Start(host.Join(0));
+            rows.failing.Add("bad");
+            for (var i = 1; i <= (isThrowingAgain ? 3 : 1); i++)
+            {
+                rows.Set(3, "a", i.ToString());
+                table.Touch(3);
+                table.Touch(4);
+                Assert.Throws<InvalidOperationException>(() => host.Scan());
+            }
+
+            rows.failing.Clear();
+            rows.Set(3, "a", "last");
+            table.Touch(3);
+
+            host.Scan();
+
+            Assert.That(table.LastScanRows, Is.EqualTo(2));
+            Assert.That(client.Apply(host.Write(0)), Is.True);
+            Assert.That(copy.Dump(), Is.EqualTo(rows.Dump()));
+            host.Scan();
+            Assert.That(table.LastScanRows, Is.Zero);
+        }
+
+        // The value is scanned after the table, which had no trouble itself.
+        [Test]
+        public void Touch_After_A_Later_Section_Threw_Is_Compared_By_The_Next()
+        {
+            var items = new Dictionary<ulong, string> { [3] = "a" };
+            var isFailing = false;
+            var host = new Replicator();
+            var table = host.AddMap("items", () => items, Codec.Write, Codec.Read, sweep: 0);
+            host.AddValue("bad", into =>
+            {
+                if (isFailing)
+                {
+                    throw new InvalidOperationException("Failing value.");
+                }
+            }, null);
+            host.Join(0);
+            isFailing = true;
+            items[3] = "b";
+            table.Touch(3);
+            Assert.Throws<InvalidOperationException>(() => host.Scan());
+            isFailing = false;
+            items[3] = "c";
+            table.Touch(3);
+
+            host.Scan();
+
+            Assert.That(table.LastScanRows, Is.EqualTo(1));
+        }
+
         [Test]
         public void Row_Whose_Finding_Threw_Is_Found_Again()
         {
@@ -446,6 +515,22 @@ namespace Artmann.Net.Replication.Tests
             host.Round(client);
 
             Assert.That(client.calls, Is.EqualTo(new[] { "removed 1 0", "added 1 new", "applied" }));
+            Assert.That(client.items[1], Is.EqualTo("new"));
+        }
+
+        [Test]
+        public void Item_Added_Under_A_Removed_Id_Is_Kept_When_The_Callback_Throws()
+        {
+            var host = Host(sweep: 1, rows: 1, out var client);
+            client.itemTable.Removed = (id, item) => throw new InvalidOperationException("Failing callback.");
+            host.items.Remove(1);
+            host.replicator.Scan();
+            host.items[1] = "new";
+            host.replicator.Scan();
+
+            Assert.That(client.replicator.Apply(host.replicator.Write(0)), Is.False);
+
+            Assert.That(client.log.errors.Single(), Does.Contain("Failing callback."));
             Assert.That(client.items[1], Is.EqualTo("new"));
         }
 

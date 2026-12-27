@@ -273,6 +273,12 @@ public byte[]? WriteUpdate(int playerId) => world.replicator.Write(playerId);
 public bool OnUpdate(byte[] update) => world.replicator.Apply(update);
 ```
 
+Then tell the replicator when a player leaves. It keeps every change until all its players have received it, so without this its memory grows for as long as the host runs:
+
+```csharp
+host.PlayerLeft += (playerId, _) => game.world.replicator.Leave(playerId);   // host is the HostSession
+```
+
 For larger worlds, `Replicator` also supports tables whose rows are sent part by part (`AddCompared`), custom table implementations (`ITable`), a cap on rows per update, and one-off events such as a sound or a notification (`AddChannel`).
 
 ## Steam and dedicated servers
@@ -294,11 +300,22 @@ var connector = new LiteNetConnector("my-game", extraMessageBytes: SecureTranspo
 connector.Connect("play.example.com", 7777);
 var link = SecureTransport.Client(connector, known.KeyOf(address));   // null the first time: takes any key
 client.Connect(link, name: "Bob");
+var isKeyHandled = known.KeyOf(address) != null;
 
-// Each frame, after client.Update:
-if (link.IsSecured && known.KeyOf(address) == null)
+// Each frame, after client.Update. In these states the host has accepted the join:
+var isAccepted = client.State is NetClientState.Lobby or NetClientState.Downloading
+    or NetClientState.Ready or NetClientState.Joined;
+if (isAccepted && !isKeyHandled)
 {
-    known.Remember(address, link.ServerKey);
+    isKeyHandled = true;
+    try
+    {
+        known.Remember(address, link.ServerKey);
+    }
+    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+    {
+        // The file can't be written. The game goes on, and the next connect takes any key again.
+    }
 }
 
 // Once client.State is Disconnected:
@@ -308,6 +325,6 @@ if (link.IsServerKeyWrong)
 }
 ```
 
-The first connect to a server trusts the key it shows. The server logs a short fingerprint of its key at start, and `SecureKey.FingerprintOf(link.ServerKey)` gives the same digits for a player to compare. A player-hosted game can encrypt its UDP links the same way with `SecureListener`. Steam links are encrypted by Steam.
+The key is remembered only once the host has accepted the join, so a connection that was refused leaves nothing behind. The first connect still trusts whoever accepted it, and an impostor can accept anyone. The server logs a short fingerprint of its key at start, and `SecureKey.FingerprintOf(link.ServerKey)` gives the same digits for a player to compare. A player-hosted game can encrypt its UDP links the same way with `SecureListener`. Steam links are encrypted by Steam.
 
 When a server promotes a player, the player's game makes a key pair. `AdminChanged` gives your game the private key (`NetAdminState.key`): store it per server, keep it secret, and pass it to `LoginAdminKey` on later joins. The server only ever gets the public key. Every login is tied to the encrypted connection it is made on, so a wrapper around an `ITransport` must forward its `ChannelBinding`.

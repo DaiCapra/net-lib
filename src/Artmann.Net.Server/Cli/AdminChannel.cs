@@ -4,8 +4,11 @@ using System.Text.Json;
 
 namespace Artmann.Net.Server
 {
-    // The running server's end of the CLI. Only this user can connect, and only from this
-    // machine: there is no network port. Each connection is one request and one answer.
+    // The running server's end of the CLI. Only this user can connect. There is no network port,
+    // but Windows shares its pipes: someone signed in as this same user on another machine can
+    // open it from there where file sharing (SMB) lets them in. It can't be closed to the NETWORK
+    // group instead: an owner who works over SSH or PowerShell remoting is in that too.
+    // Each connection is one request and one answer.
     // Requests run on the main thread, in a frame. A command that goes on after its answer (a
     // save) answers once it ended, 'stop' once the world is saved and the server is down.
     public class AdminChannel : IDisposable
@@ -16,6 +19,10 @@ namespace Artmann.Net.Server
         // The CLI sends its request as soon as it is connected.
         private const int RequestTimeoutMs = 10000;
 
+        // After a failure to listen, how long until the next try. Doubles up to the most.
+        private const int FirstRetryMs = 500;
+        private const int MaxRetryMs = 60000;
+
         // Close waits this long for the last answers to be written.
         private const int LastAnswersMs = 1000;
 
@@ -24,15 +31,18 @@ namespace Artmann.Net.Server
         private readonly ILogger _logger;
 
         private readonly object _lock = new();
-        private readonly List<TaskCompletionSource<AdminResult>> _stopWaiters = new();
 
-        // Requests posted to the main thread that it hasn't picked up yet. Once the loop has
+        // An answer is the line of JSON that is sent. It is made on the main thread: its data may be the game's own
+        // list, which the next frame changes.
+        private readonly List<TaskCompletionSource<string>> _stopWaiters = new();
+
+        // Requests posted to the main thread that it hasn't picked up yet, with their command. Once the loop has
         // stopped nobody pumps it, so Close answers these rather than leave the CLI waiting.
-        private readonly HashSet<TaskCompletionSource<AdminResult>> _pending = new();
+        private readonly Dictionary<TaskCompletionSource<string>, string> _pending = new();
 
         // Commands the main thread started that have no answer yet. The end of one may need a frame too, so Close
         // answers these as well.
-        private readonly HashSet<TaskCompletionSource<AdminResult>> _started = new();
+        private readonly HashSet<TaskCompletionSource<string>> _started = new();
 
         // Connections being served, and some that are done.
         private readonly List<Task> _serving = new();
@@ -79,23 +89,26 @@ namespace Artmann.Net.Server
                 }
 
                 _closed = result;
+                var stopAnswer = LineOf(result);
                 foreach (var waiter in _stopWaiters)
                 {
-                    waiter.TrySetResult(result);
+                    waiter.TrySetResult(stopAnswer);
                 }
 
                 _stopWaiters.Clear();
 
-                foreach (var waiter in _pending)
+                var pendingAnswer = LineOf(AdminResult.Refused("The server stopped before it could answer."));
+                foreach (var (waiter, command) in _pending)
                 {
-                    waiter.TrySetResult(AdminResult.Refused("The server stopped before it could answer."));
+                    waiter.TrySetResult(command == AdminCommands.Stop ? stopAnswer : pendingAnswer);
                 }
 
                 _pending.Clear();
 
+                var startedAnswer = LineOf(AdminResult.Refused("The server stopped before the command finished."));
                 foreach (var waiter in _started)
                 {
-                    waiter.TrySetResult(AdminResult.Refused("The server stopped before the command finished."));
+                    waiter.TrySetResult(startedAnswer);
                 }
 
                 _started.Clear();
@@ -115,8 +128,13 @@ namespace Artmann.Net.Server
             _cancel?.Dispose();
         }
 
+        // Some folders (network shares, Docker mounts) can't hold a socket, so a failure may last as long as the server
+        // runs: it is logged once, not on every try.
         private async Task AcceptLoop(CancellationToken token)
         {
+            string failure = null;
+            var isUnreachable = false;
+            var retryMs = FirstRetryMs;
             while (!token.IsCancellationRequested)
             {
                 NamedPipeServerStream pipe = null;
@@ -124,7 +142,16 @@ namespace Artmann.Net.Server
                 {
                     pipe = new NamedPipeServerStream(_address, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances,
                         PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+                    if (isUnreachable)
+                    {
+                        isUnreachable = false;
+                        failure = null;
+                        _logger.Log(LogLevel.Info, "Commands from the command line can reach this server again.");
+                    }
+
                     await pipe.WaitForConnectionAsync(token);
+                    failure = null;
+                    retryMs = FirstRetryMs;
                     var connection = pipe;
                     pipe = null;
                     lock (_lock)
@@ -139,8 +166,23 @@ namespace Artmann.Net.Server
                 }
                 catch (Exception e)
                 {
-                    _logger.Log(LogLevel.Warn, $"The admin channel could not accept: {e.Message}");
-                    await Task.Delay(1000, CancellationToken.None);
+                    if (e.Message != failure)
+                    {
+                        failure = e.Message;
+                        _logger.Log(LogLevel.Warn, $"The admin channel could not accept: {e.Message}");
+                    }
+
+                    // No pipe at all, rather than one client that failed.
+                    if (pipe == null && !isUnreachable)
+                    {
+                        isUnreachable = true;
+                        _logger.Log(LogLevel.Warn, "Commands from the command line can't reach this server until that works.");
+                    }
+
+                    // Before the wait: a client could still connect to it, and get no answer.
+                    pipe?.Dispose();
+                    await Task.Delay(retryMs, token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                    retryMs = Math.Min(retryMs * 2, MaxRetryMs);
                 }
                 finally
                 {
@@ -157,8 +199,8 @@ namespace Artmann.Net.Server
                 {
                     using var reader = new StreamReader(pipe, leaveOpen: true);
                     await using var writer = new StreamWriter(pipe, leaveOpen: true) { AutoFlush = true };
-                    var result = await Answer(await ReadRequest(reader, token));
-                    await writer.WriteLineAsync(LineOf(result));
+                    var answer = await Answer(await ReadRequest(reader, token));
+                    await writer.WriteLineAsync(answer);
                 }
                 catch (IOException)
                 {
@@ -209,23 +251,23 @@ namespace Artmann.Net.Server
             }
         }
 
-        private async Task<AdminResult> Answer(string line)
+        private async Task<string> Answer(string line)
         {
             var request = Parse(line);
             if (request?.command == null)
             {
-                return AdminResult.Refused("The request was not understood.");
+                return LineOf(AdminResult.Refused("The request was not understood."));
             }
 
-            var answer = new TaskCompletionSource<AdminResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var answer = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
             lock (_lock)
             {
                 if (_closed != null)
                 {
-                    return request.command == AdminCommands.Stop ? _closed : AdminResult.Refused("The server has stopped.");
+                    return LineOf(request.command == AdminCommands.Stop ? _closed : AdminResult.Refused("The server has stopped."));
                 }
 
-                _pending.Add(answer);
+                _pending.Add(answer, request.command);
             }
 
             _mainThread.Post(_ => Start(request, answer), null);
@@ -233,7 +275,7 @@ namespace Artmann.Net.Server
         }
 
         // On the main thread.
-        private void Start(AdminRequest request, TaskCompletionSource<AdminResult> answer)
+        private void Start(AdminRequest request, TaskCompletionSource<string> answer)
         {
             var isStop = request.command == AdminCommands.Stop;
             lock (_lock)
@@ -270,19 +312,21 @@ namespace Artmann.Net.Server
             }
         }
 
-        private async Task AnswerAtTheEnd(Task<AdminResult> end, TaskCompletionSource<AdminResult> answer)
+        // The await comes back to the main thread, which is installed while the server runs.
+        private async Task AnswerAtTheEnd(Task<AdminResult> end, TaskCompletionSource<string> answer)
         {
             Finish(answer, await end);
         }
 
-        // On any thread. Does nothing when Close was first: a command gets one answer.
-        private void Finish(TaskCompletionSource<AdminResult> answer, AdminResult result)
+        // On the main thread. Does nothing when Close was first: a command gets one answer.
+        private void Finish(TaskCompletionSource<string> answer, AdminResult result)
         {
+            var line = LineOf(result);
             lock (_lock)
             {
                 if (_started.Remove(answer))
                 {
-                    answer.TrySetResult(result);
+                    answer.TrySetResult(line);
                 }
             }
         }

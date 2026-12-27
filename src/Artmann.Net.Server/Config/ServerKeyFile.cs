@@ -29,6 +29,14 @@ namespace Artmann.Net.Server
             }
         }
 
+        // A key that was copied in can have a mode that lets others read it, and it stays that way. On Unix only.
+        internal static bool IsOpenToOthers(string folder)
+        {
+            var path = Path.Combine(folder, FileName);
+            return !OperatingSystem.IsWindows() && File.Exists(path)
+                && (File.GetUnixFileMode(path) & (UnixFileMode.GroupRead | UnixFileMode.OtherRead)) != 0;
+        }
+
         // An empty file is a damaged one too: a new key in its place would turn away every player who knows the old one.
         private static SecureKey Read(string path)
         {

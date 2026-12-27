@@ -7,20 +7,21 @@ namespace Artmann.Net.LiteNet
 {
     // A client's UDP link to the host. Owns its NetManager and polls it whenever the inbox
     // runs dry, so ClientSession.Update drives it. Messages sent before the connection is up
-    // wait and go out once it is.
+    // wait and go out once it is. It connects once: the next connection takes a new connector.
     public class LiteNetConnector : LiteNetSocket, ITransport, IFrameSender
     {
-        // How long the socket stays open after Close, at most, for the host to hear of it. LiteNetLib says it again
-        // every 300 ms.
-        private const int CloseWaitMs = 1000;
-
         private readonly string _key;
         private readonly ChannelStripes _stripes;
         private readonly List<byte[]> _waiting = new();
 
         // The host's addresses not tried yet.
-        private readonly Queue<IPEndPoint> _untried = new();
+        private readonly Queue<IPAddress> _untried = new();
+        private int _port;
+
+        // Finds them, off the game's thread. Null when it is done, or there was nothing to look up.
+        private Task<List<IPAddress>> _lookup;
         private NetPeer _peer;
+        private bool _isUsed;
         private bool _connected;
         private bool _closed;
         private bool _isStopping;
@@ -30,7 +31,7 @@ namespace Artmann.Net.LiteNet
             : base(limits ??= new NetLimits())
         {
             _key = key;
-            _stripes = new ChannelStripes(limits.maxHostMessageBytes + extraMessageBytes, limits.maxSnapshotBytes);
+            _stripes = new ChannelStripes(MessageLimit(limits.maxHostMessageBytes, extraMessageBytes), limits.maxSnapshotBytes);
         }
 
         public bool IsConnected => !_closed;
@@ -43,12 +44,29 @@ namespace Artmann.Net.LiteNet
 
         public override int RoundTripMs => _peer?.RoundTripTime ?? 0;
 
-        // False when no socket could be opened, or the host has no address; the link is closed then.
+        // False when no socket could be opened, or the port or the address can't be one; the link is closed then. A
+        // host name is looked up off the game's thread, and TryReceive goes on once it is found. One that nobody knows
+        // closes the link then.
         public bool Connect(string host, int port)
         {
+            if (_isUsed || _closed)
+            {
+                throw new InvalidOperationException("This connector was used or closed already. Make a new one for each connection.");
+            }
+
+            _isUsed = true;
             Address = host;
+            _port = port;
+
             // A link to this machine stays on loopback, so the firewall isn't asked about it.
-            if (!Open(0, localOnly: IsLocal(host)) || !Find(host, port) || !TryNext())
+            var isStarted = port is >= IPEndPoint.MinPort and <= IPEndPoint.MaxPort && Open(0, localOnly: IsLocal(host));
+            if (isStarted && !IsAddress(host))
+            {
+                _lookup = Task.Run(() => Find(host));
+                return true;
+            }
+
+            if (!isStarted || !TryFirst(Find(host)))
             {
                 Close();
                 return false;
@@ -57,7 +75,8 @@ namespace Artmann.Net.LiteNet
             return true;
         }
 
-        // The addresses to try, in order: a host can have an IPv6 one that this machine can't reach.
+        // The addresses to try, in order: a host can have an IPv6 one that this machine can't reach. A host name's are
+        // asked for off the game's thread.
         protected virtual IEnumerable<IPAddress> Resolve(string host)
         {
             if (string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase))
@@ -71,33 +90,44 @@ namespace Artmann.Net.LiteNet
             return six.Concat(four);
         }
 
-        // False for a host name nobody knows, or a port that can't be one.
-        private bool Find(string host, int port)
+        // None for a host name nobody knows.
+        private List<IPAddress> Find(string host)
         {
             try
             {
-                foreach (var address in Resolve(host))
-                {
-                    _untried.Enqueue(new IPEndPoint(address, port));
-                }
-
-                return true;
+                return Resolve(host).ToList();
             }
             catch (Exception exception) when (exception is SocketException or ArgumentException)
             {
-                return false;
+                return new List<IPAddress>();
             }
+        }
+
+        private bool TryFirst(List<IPAddress> addresses)
+        {
+            foreach (var address in addresses)
+            {
+                _untried.Enqueue(address);
+            }
+
+            return TryNext();
         }
 
         private bool TryNext()
         {
-            if (!_untried.TryDequeue(out var target))
+            if (!_untried.TryDequeue(out var address))
             {
                 return false;
             }
 
-            _peer = manager.Connect(target, _key);
+            _peer = manager.Connect(new IPEndPoint(address, _port), _key);
             return true;
+        }
+
+        // Needs no lookup.
+        private static bool IsAddress(string host)
+        {
+            return IsLocal(host) || IPAddress.TryParse(host, out _);
         }
 
         private static bool IsLocal(string host)
@@ -130,6 +160,11 @@ namespace Artmann.Net.LiteNet
                 return true;
             }
 
+            if (!_closed && _lookup is { IsCompleted: true })
+            {
+                EndLookup();
+            }
+
             if (!_closed)
             {
                 manager.PollEvents();
@@ -138,7 +173,18 @@ namespace Artmann.Net.LiteNet
             return _stripes.TryTake(out message);
         }
 
-        // Also after the host dropped the link: its threads still run until stopped.
+        private void EndLookup()
+        {
+            var addresses = _lookup.GetAwaiter().GetResult();
+            _lookup = null;
+            if (!TryFirst(addresses))
+            {
+                Close();
+            }
+        }
+
+        // Also after the host dropped the link: its threads still run until stopped. A
+        // lookup that isn't done is left to end by itself, and nobody takes what it finds.
         public void Close(NetDisconnectReason reason = NetDisconnectReason.Unknown)
         {
             _closed = true;
@@ -166,7 +212,7 @@ namespace Artmann.Net.LiteNet
                 var until = Environment.TickCount64 + CloseWaitMs;
                 while (peer.ConnectionState != ConnectionState.Disconnected && Environment.TickCount64 < until)
                 {
-                    await Task.Delay(10);
+                    await Task.Delay(CloseCheckMs);
                 }
 
                 manager.Stop();

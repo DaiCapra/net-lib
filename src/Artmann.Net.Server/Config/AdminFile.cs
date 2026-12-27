@@ -42,6 +42,9 @@ namespace Artmann.Net.Server
                 var contents = (File.Exists(path) ? JsonFiles.Read<Contents>(path) : null) ?? new Contents();
                 contents.admins ??= new List<AdminEntry>();
                 contents.admins.ForEach(Check);
+
+                // Base64 can be written in more than one way, with spaces in it for one, and entries are found by its text.
+                contents.admins.ForEach(entry => entry.key = Convert.ToBase64String(Convert.FromBase64String(entry.key)));
                 return new AdminFile(path, contents);
             }
             catch (Exception e) when (e is JsonException or FormatException)

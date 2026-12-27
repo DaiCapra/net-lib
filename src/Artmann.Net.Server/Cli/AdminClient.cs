@@ -24,7 +24,7 @@ namespace Artmann.Net.Server
                 if (pipe == null)
                 {
                     var folder = AdminAddress.FullPathOf(dataFolder);
-                    var isDenied = error is UnauthorizedAccessException or SocketException { SocketErrorCode: SocketError.AccessDenied };
+                    var isDenied = IsDenied(error);
                     result = AdminResult.Refused(isDenied
                         ? $"The server on {folder} belongs to another user, or only one of the two runs as administrator. Use the server's own user."
                         : $"No server is running on {folder}.");
@@ -50,7 +50,13 @@ namespace Artmann.Net.Server
         public static bool IsRunning(string id, string dataFolder)
         {
             using var pipe = Connect(id, dataFolder, 0, out var error);
-            return pipe != null || error is UnauthorizedAccessException;
+            return pipe != null || IsDenied(error);
+        }
+
+        // On Linux and macOS the system itself refuses another user's socket, and that is a SocketException.
+        private static bool IsDenied(Exception? error)
+        {
+            return error is UnauthorizedAccessException or SocketException { SocketErrorCode: SocketError.AccessDenied };
         }
 
         // Null when no answer came.

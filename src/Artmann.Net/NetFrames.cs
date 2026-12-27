@@ -12,18 +12,22 @@ namespace Artmann.Net
     // bytes (an update, a game message), which go as they are.
     public class NetFrames
     {
-        private readonly MessagePackSerializerOptions _options = MessagePackSerializerOptions.Standard
-            .WithResolver(CompositeResolver.Create(
-                BuiltinResolver.Instance,
-                NetResolver.Instance,
-                DynamicGenericResolver.Instance))
-            .WithCompression(MessagePackCompression.Lz4BlockArray);
+        private readonly MessagePackSerializerOptions _options;
 
         // Client messages: no LZ4, so a declared size can't make the reader allocate more than the frame.
         private readonly MessagePackSerializerOptions _plainOptions;
 
-        public NetFrames()
+        // maxHostMessageBytes: the most a host message may hold once decompressed (NetLimits.maxHostMessageBytes).
+        // The link's limit counts it compressed, so a small one could still declare gigabytes.
+        public NetFrames(int maxHostMessageBytes = NetProtocol.MaxHostMessageBytes)
         {
+            _options = MessagePackSerializerOptions.Standard
+                .WithResolver(CompositeResolver.Create(
+                    BuiltinResolver.Instance,
+                    NetResolver.Instance,
+                    DynamicGenericResolver.Instance))
+                .WithCompression(MessagePackCompression.Lz4BlockArray)
+                .WithSecurity(MessagePackSecurity.TrustedData.WithMaximumDecompressedSize(maxHostMessageBytes));
             _plainOptions = _options
                 .WithCompression(MessagePackCompression.None)
                 .WithSecurity(MessagePackSecurity.UntrustedData);

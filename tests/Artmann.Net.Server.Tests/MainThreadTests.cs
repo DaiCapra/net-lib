@@ -74,6 +74,31 @@ namespace Artmann.Net.Server.Tests
             Assert.That(runs, Is.EqualTo(2));
         }
 
+        // The wait may be for a save's write.
+        [Test]
+        public void Work_That_Fails_During_A_Wait_Does_Not_End_It()
+        {
+            var thread = new MainThread();
+            var write = new TaskCompletionSource<bool>();
+            thread.Post(_ => throw new InvalidOperationException("first"), null);
+            thread.Post(_ => throw new InvalidOperationException("second"), null);
+            thread.Post(_ => write.SetResult(true), null);
+
+            Assert.That(thread.Wait(write.Task), Is.True);
+
+            Assert.That(thread.Pump, Throws.InvalidOperationException.With.Message.EqualTo("first"));
+            Assert.That(thread.Pump, Throws.InvalidOperationException.With.Message.EqualTo("second"));
+            Assert.That(thread.Pump, Throws.Nothing);
+        }
+
+        [Test]
+        public void Wait_Throws_The_Error_Of_Its_Own_Task()
+        {
+            var thread = new MainThread();
+
+            Assert.That(() => thread.Wait(Task.FromException<bool>(new IOException("disk full"))), Throws.InstanceOf<IOException>());
+        }
+
         [Test]
         public void Send_Runs_At_Once_And_Only_On_The_Main_Thread()
         {

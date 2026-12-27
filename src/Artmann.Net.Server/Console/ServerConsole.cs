@@ -1,15 +1,32 @@
+using System.Collections.Concurrent;
+
 namespace Artmann.Net.Server
 {
     // Commands typed into the server's window. Lines are read on their own thread and run on
     // the main thread. In a window, keys are read one by one (Tab completes, Up and Down go
     // through history); without one (a service, Docker) stdin is read by line, or is closed.
+    //
+    // Answers are written on a thread of their own, as ServerLog does its lines: a window or a pipe that takes no
+    // output must not hold up the game.
     public class ServerConsole
     {
+        // Output that takes nothing misses the answers beyond this.
+        private const int MaxOutput = 1000;
+
+        // How long the server's end waits for the last answers.
+        private const int FlushWaitMs = 500;
+
         private readonly IServerGame _game;
         private readonly ServerAdmin _admin;
         private readonly CompletionLists _lists;
         private readonly MainThread _mainThread;
         private readonly ILogger _logger;
+
+        // Writes to the console that are still to be done.
+        private readonly BlockingCollection<Action> _output = new(MaxOutput);
+
+        // Started by the first of them.
+        private Thread? _outputThread;
 
         // Set while keys are read in a window.
         private PromptWriter? _writer;
@@ -21,10 +38,13 @@ namespace Artmann.Net.Server
             _lists = lists;
             _mainThread = mainThread;
             _logger = logger;
+
+            // Console.Out is looked up on each line: a PromptWriter takes its place in a window.
+            Print = line => WriteLater(() => Console.WriteLine(line));
         }
 
-        // Where the answers go. Console.Out is looked up on each line: a PromptWriter takes its place in a window.
-        public Action<string> Print { get; set; } = line => Console.WriteLine(line);
+        // Where the answers go. Called on the main thread, so it must not block.
+        public Action<string> Print { get; set; }
 
         public void Listen()
         {
@@ -39,9 +59,12 @@ namespace Artmann.Net.Server
             }
         }
 
-        // When the server stops, so the window doesn't end on an empty prompt.
+        // When the server stops: the last answers are written, and the window doesn't end on an empty prompt.
+        // Output that is blocked is not waited for.
         public void StopKeys()
         {
+            _output.CompleteAdding();
+            _outputThread?.Join(FlushWaitMs);
             _writer?.ClosePrompt();
         }
 
@@ -99,7 +122,10 @@ namespace Artmann.Net.Server
             else if (isClear)
             {
                 // Only in a window; a log file or a pipe has nothing to clear.
-                _writer?.ClearScreen();
+                if (_writer != null)
+                {
+                    WriteLater(_writer.ClearScreen);
+                }
             }
             else
             {
@@ -130,8 +156,40 @@ namespace Artmann.Net.Server
             Say($"  {CommandCompleter.ClearCommand,-18} Clears the window.");
         }
 
-        // A console that can't be written to (its window is gone, or the disk its output goes to is full) must not
-        // take the server down with it.
+        // On the main thread. In the order they came.
+        private void WriteLater(Action write)
+        {
+            // After StopKeys nobody writes any more.
+            if (_output.IsAddingCompleted)
+            {
+                return;
+            }
+
+            if (_outputThread == null)
+            {
+                _outputThread = new Thread(WriteOutput) { IsBackground = true, Name = "Server console output" };
+                _outputThread.Start();
+            }
+
+            _output.TryAdd(write);
+        }
+
+        private void WriteOutput()
+        {
+            foreach (var write in _output.GetConsumingEnumerable())
+            {
+                try
+                {
+                    write();
+                }
+                catch (Exception)
+                {
+                    // The window is gone, or the disk the output goes to is full: nobody sees the answer.
+                }
+            }
+        }
+
+        // An answer that can't be printed must not take the server down with it.
         private void Say(string line)
         {
             try
@@ -214,8 +272,9 @@ namespace Artmann.Net.Server
                     _mainThread.Post(_ => Execute(line), null);
                 }
             }
-            catch (IOException e)
+            catch (Exception e)
             {
+                // As in ReadKeys. A bad stdin isn't always an IOException.
                 _logger.Log(LogLevel.Warn, $"The console stopped reading: {e.Message}");
             }
         }

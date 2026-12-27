@@ -108,6 +108,51 @@ namespace Artmann.Net.Server.Tests
             }
         }
 
+        // Text selected in the window: the lock is free, and the write itself waits.
+        [Test]
+        public void Close_Does_Not_Wait_For_A_Write_That_Blocks()
+        {
+            using var open = new ManualResetEventSlim();
+            var screen = new Screen();
+            var writer = new PromptWriter(screen, () => Width);
+            writer.Draw("status", 6, "");
+            screen.onWrite = () => open.Wait(20000);
+
+            try
+            {
+                Assert.That(Task.Run(writer.ClosePrompt).Wait(10000), Is.True);
+            }
+            finally
+            {
+                open.Set();
+            }
+
+            Assert.That(() => screen.Rows, Is.EqualTo(new[] { "" }).After(5000, 20), "the prompt goes once the window writes again");
+            writer.Draw("status", 6, "");
+            Assert.That(screen.Rows, Is.EqualTo(new[] { "" }));
+        }
+
+        // Drawn two columns wide: erasing one more or less would leave a part of the prompt.
+        [TestCase("a", 1)]
+        [TestCase("\u2606", 1)]
+        [TestCase("\u231A", 2)]
+        [TestCase("\u26A1", 2)]
+        [TestCase("\u2705", 2)]
+        [TestCase("\u2B50", 2)]
+        [TestCase("\U0001F197", 2)]
+        [TestCase("\U0001F600", 2)]
+        public void Erases_As_Many_Columns_As_The_Text_Takes(string text, int columns)
+        {
+            var screen = new StringWriter();
+            var writer = new PromptWriter(screen, () => Width);
+            writer.Draw(text, text.Length, "");
+            screen.GetStringBuilder().Clear();
+
+            writer.ClosePrompt();
+
+            Assert.That(screen.ToString(), Is.EqualTo($"\r{new string(' ', PromptWriter.Prompt.Length + columns)}\r"));
+        }
+
         // As on Linux and macOS: every write takes the lock of the Console.Out it is made for.
         [Test]
         public void Log_And_Keys_Do_Not_Wait_For_Each_Other()
@@ -144,6 +189,7 @@ namespace Artmann.Net.Server.Tests
             private readonly List<StringBuilder> _rows = new() { new StringBuilder() };
             public object consoleOut = new();
             public bool isPromptBroken;
+            public Action onWrite = () => { };
 
             public override Encoding Encoding => Encoding.UTF8;
             public int Column { get; private set; }
@@ -151,6 +197,7 @@ namespace Artmann.Net.Server.Tests
 
             public override void Write(string value)
             {
+                onWrite();
                 if (isPromptBroken && value.Contains(PromptWriter.Prompt))
                 {
                     throw new IOException("gone");

@@ -10,6 +10,13 @@ namespace Artmann.Net.LiteNet
         // What one packet carries of a frame, at the smallest MTU.
         internal static readonly int PacketBytes = NetConstants.InitialMtu - NetConstants.FragmentedHeaderTotalSize;
 
+        // How long the socket stays open after a close, at most, for the far end to hear of it. LiteNetLib says it
+        // again every 300 ms.
+        protected const int CloseWaitMs = 1000;
+
+        // How often whoever waits for that looks.
+        protected const int CloseCheckMs = 10;
+
         protected readonly NetManager manager;
 
         protected LiteNetSocket(NetLimits limits)
@@ -46,6 +53,12 @@ namespace Artmann.Net.LiteNet
 
             var reason = (NetDisconnectReason)data.GetByte();
             return Enum.IsDefined(reason) ? reason : NetDisconnectReason.Unknown;
+        }
+
+        // The largest message to take. A limit of int.MaxValue stands for none, so the sum may not wrap.
+        protected static int MessageLimit(int maxBytes, int extraBytes)
+        {
+            return (int)Math.Min((long)maxBytes + extraBytes, int.MaxValue);
         }
 
         // Queued sends go out now, not at the manager's next update.

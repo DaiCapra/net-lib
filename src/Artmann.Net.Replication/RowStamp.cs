@@ -5,7 +5,7 @@ namespace Artmann.Net.Replication
     {
         public ulong version;
 
-        // The version of the last scan that compared the row.
+        // The last scan that compared the row, by ComparedTable's own count.
         public ulong scanned;
 
         // The row was sent with other content than the last scan saw, or its compare threw, so the next

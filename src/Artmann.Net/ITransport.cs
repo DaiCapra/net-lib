@@ -8,7 +8,7 @@ namespace Artmann.Net
         // False once either end closed the link or the connection dropped.
         bool IsConnected { get; }
 
-        // The far end's IP address, without the port. The host bans by it.
+        // The far end's IP address, without the port. The host bans and limits by its key (NetAddress.KeyOf).
         string Address { get; }
 
         void Send(byte[] message);

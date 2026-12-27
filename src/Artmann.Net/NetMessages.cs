@@ -6,7 +6,7 @@ namespace Artmann.Net
     // client must match. What the game sends inside them is the game's to version, in its fingerprint.
     public static class NetProtocol
     {
-        public const int Version = 19;
+        public const int Version = 20;
 
         // The rest are the defaults of NetLimits.
 
@@ -72,8 +72,9 @@ namespace Artmann.Net
         // Either way: the game's own message sent as one of its types, under the type's name.
         Typed = 25,
 
-        // Client to host: the public key that an AdminState asked for.
+        // Client to host: the public key that an AdminState asked for. Host to client: whether it was stored.
         AdminKey = 26,
+        AdminKeyAnswer = 27,
     }
 
     public enum NetRefusal
@@ -122,7 +123,7 @@ namespace Artmann.Net
         // The host hasn't started the game: the world comes later, with StartGame.
         [Key(2)] public bool inLobby;
 
-        // Players can log in as admin (a dedicated server with an admin password).
+        // Players can log in as admin: the host has an admin password, or promoted players whose keys it takes.
         [Key(3)] public bool hasAdmin;
     }
 
@@ -226,9 +227,19 @@ namespace Artmann.Net
     [MessagePackObject]
     public class AdminKeyMessage
     {
-        // The AdminState's: a key made for an earlier promotion is not the one the player's game kept.
+        // The AdminState's: a key made for an earlier promotion is not the one the player's game keeps.
         [Key(0)] public int ask;
         [Key(1)] public byte[] publicKey;
+    }
+
+    [MessagePackObject]
+    public class AdminKeyAnswerMessage
+    {
+        // The AdminKey's.
+        [Key(0)] public int ask;
+
+        // The key logs the player in from now on, in place of an older one. If not, the older one still does.
+        [Key(1)] public bool isStored;
     }
 
     [MessagePackObject]

@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Reflection;
 
 namespace Artmann.Net.Tests
 {
@@ -206,6 +207,29 @@ namespace Artmann.Net.Tests
             }
 
             Assert.That(result, Is.EqualTo(SplitResult.Invalid));
+        }
+
+        // Two gigabytes came already: with no limit, one more part must not wrap the count around.
+        [Test]
+        public void Part_Past_What_An_Array_Can_Hold_Is_Invalid()
+        {
+            var splitter = new MessageSplitter(Limit, int.MaxValue);
+            Split(splitter, Bytes(1000), _frames);
+            Assert.That(Join(splitter, _frames[0], out _), Is.EqualTo(SplitResult.Partial));
+            typeof(MessageSplitter).GetField("_received", BindingFlags.NonPublic | BindingFlags.Instance).SetValue(splitter, int.MaxValue - 1);
+
+            Assert.That(Join(splitter, _frames[1], out _), Is.EqualTo(SplitResult.Invalid));
+        }
+
+        [Test]
+        public void Longest_Message_Takes_As_Many_Frames_As_It_Needs()
+        {
+            var splitter = new MessageSplitter(MessageSplitter.DefaultLimit, int.MaxValue);
+            const int PartHeader = 5;
+
+            var count = splitter.FrameCount(int.MaxValue);
+
+            Assert.That((long)count * (splitter.Limit - PartHeader), Is.GreaterThanOrEqualTo(int.MaxValue));
         }
 
         // Every frame of the message, each in its own array.

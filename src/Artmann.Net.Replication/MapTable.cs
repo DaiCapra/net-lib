@@ -85,8 +85,16 @@ namespace Artmann.Net.Replication
             if (parts.IsWhole)
             {
                 items.Remove(id);
-                Removed?.Invoke(id, old);
-                items[id] = item;
+                try
+                {
+                    Removed?.Invoke(id, old);
+                }
+                finally
+                {
+                    // Also when it threw: the host has the new item, and won't send it again.
+                    items[id] = item;
+                }
+
                 Added?.Invoke(id, item);
                 return;
             }

@@ -1,3 +1,4 @@
+using System.Net;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -6,9 +7,13 @@ namespace Artmann.Net.Server
     // bans.json: the addresses the server refuses. Written on every change, so a ban lasts
     // into the next start. No file until the first ban. Read at the start only: a hand edit made while the server
     // runs is lost with the next change.
+    // An address is kept and compared as its key (NetAddress.KeyOf): an IPv6 one stands for its whole /64, however it
+    // is written.
     public class BanFile : INetBans
     {
         public const string FileName = "bans.json";
+
+        private const int KeyPrefixBits = 64;
 
         private readonly string _path;
         private readonly Contents _contents;
@@ -39,6 +44,7 @@ namespace Artmann.Net.Server
                     throw new FormatException("an address is null or empty");
                 }
 
+                contents.addresses = contents.addresses.Select(KeyIn).Distinct().ToList();
                 return new BanFile(path, contents);
             }
             catch (Exception e) when (e is JsonException or FormatException)
@@ -47,16 +53,29 @@ namespace Artmann.Net.Server
             }
         }
 
+        // An owner who wrote a range must not think it is banned. A misspelt id or a host name can't be told from an id.
+        private static string KeyIn(string address)
+        {
+            var key = NetAddress.KeyOf(address);
+            var isKeyOfIp = IPNetwork.TryParse(key, out var network) && network.PrefixLength == KeyPrefixBits;
+            if (key.Any(char.IsWhiteSpace) || (key.Contains('/') && !isKeyOfIp))
+            {
+                throw new FormatException($"'{address}' is not an address. Each entry is one address, or the /{KeyPrefixBits} of an IPv6 one");
+            }
+
+            return key;
+        }
+
         public bool IsBanned(string address)
         {
-            return _contents.addresses.Contains(address);
+            return _contents.addresses.Contains(NetAddress.KeyOf(address));
         }
 
         public void Ban(string address)
         {
             if (!IsBanned(address))
             {
-                Change(addresses => addresses.Add(address));
+                Change(addresses => addresses.Add(NetAddress.KeyOf(address)));
             }
         }
 
@@ -68,7 +87,7 @@ namespace Artmann.Net.Server
                 return false;
             }
 
-            Change(addresses => addresses.Remove(address));
+            Change(addresses => addresses.Remove(NetAddress.KeyOf(address)));
             return true;
         }
 

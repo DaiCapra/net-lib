@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Text;
 
 namespace Artmann.Net.Replication.Tests
@@ -663,6 +664,20 @@ namespace Artmann.Net.Replication.Tests
 
             Assert.That(Replicator.PartsOf(update), Is.EqualTo(new[] { new UpdatePart("weather", 4, false), new UpdatePart("chat", 5, true) }));
             Assert.That(Replicator.PartsOf(update.AsSpan(0, update.Length - 1)), Is.Null);
+        }
+
+        // One more than the largest count is 0 again.
+        [Test]
+        public void Counts_That_Wrap_Around_Can_Not_Be_Read()
+        {
+            var update = new ArrayBufferWriter<byte>();
+            foreach (var number in new[] { 2UL, 1UL, 2UL, 0UL, ulong.MaxValue, 1UL })
+            {
+                Wire.WriteVarint(update, number);
+            }
+
+            Assert.That(Replicator.TryReadVersions(update.WrittenSpan, out _, out _), Is.True);
+            Assert.That(Replicator.PartsOf(update.WrittenSpan), Is.Null);
         }
 
         [Test]

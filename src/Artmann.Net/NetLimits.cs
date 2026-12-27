@@ -6,7 +6,8 @@ namespace Artmann.Net
     public class NetLimits
     {
         // Links. See NetProtocol for what these three guard against. The message sizes are what one end takes
-        // from the other, so the end that sends must stay under them.
+        // from the other, so the end that sends must stay under them. A host message counts both as it is sent and
+        // once decompressed (NetFrames).
         public int disconnectTimeoutMs = NetProtocol.DisconnectTimeoutMs;
         public int maxClientMessageBytes = NetProtocol.MaxClientMessageBytes;
         public int maxHostMessageBytes = NetProtocol.MaxHostMessageBytes;
@@ -37,10 +38,16 @@ namespace Artmann.Net
         // Host: longer player names are cut.
         public int maxNameLength = 24;
 
-        // Host: the world goes out in parts of this size, which is how fine the client's progress is.
-        public int snapshotPartBytes = 64 * 1024;
+        // Host: the world goes out in parts of this size, which is how fine the client's progress is. A little
+        // under the 64 KB frame of the UDP link: a part that doesn't compress still fits in one frame with its
+        // headers. One that spills into a second frame leaves half the link's channels nearly unused.
+        public int snapshotPartBytes = 60 * 1024;
 
-        // Host: how often a player waiting for a world upload slot hears that they still wait.
+        // Host: writing a world is costly, so one address gets no two within this time; a player who comes sooner
+        // waits as for an upload slot. Not for a link without an address, or from this machine. 0 turns it off.
+        public float snapshotAddressIntervalSeconds = 2f;
+
+        // Host: how often a player waiting for the world hears that they still wait.
         public float snapshotQueueNoticeSeconds = 5f;
 
         // Host: a download with no progress for this long is closed. Longer than the client's

@@ -94,6 +94,18 @@ namespace Artmann.Net.Tests
             Assert.That(() => Codec.Read<Move>(Codec.Write("text")), Throws.Exception);
         }
 
+        // 600 levels fit the stack also without a limit, so a codec that lost its limit fails here and no more.
+        [Test]
+        public void Bytes_Nested_Too_Deep_Throw()
+        {
+            foreach (var codec in new[] { NetCodec.Default, NetCodec.Untrusted })
+            {
+                Assert.That(codec.Read<NestedBytes.Node>(NestedBytes.Nodes(400)), Is.Not.Null);
+                Assert.That(() => codec.Read<NestedBytes.Node>(NestedBytes.Nodes(600)), Throws.InstanceOf<MessagePackSerializationException>());
+                Assert.That(() => codec.Read<object>(NestedBytes.Arrays(600)), Throws.InstanceOf<MessagePackSerializationException>());
+            }
+        }
+
         // The defaults of INetCodec, for a codec that writes only the two it must.
         [Test]
         public void Codec_Without_Array_Forms_Gets_Them()

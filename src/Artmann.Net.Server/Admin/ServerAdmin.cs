@@ -16,6 +16,9 @@ namespace Artmann.Net.Server
         private readonly Func<int> _port;
         private readonly ILogger _logger;
 
+        // Demoted, but still in admins.json, which couldn't be written: they log nobody in until the server restarts.
+        private readonly List<byte[]> _revokedKeys = new();
+
         private readonly Stopwatch _uptime = Stopwatch.StartNew();
 
         // The port is asked for on each 'status': the server listens later.
@@ -32,7 +35,7 @@ namespace Artmann.Net.Server
 
         public AdminCommands Commands { get; }
 
-        public IReadOnlyList<byte[]> Keys => _setup.admins.Keys;
+        public IReadOnlyList<byte[]> Keys => _setup.admins.Keys.Where(key => !IsRevoked(key)).ToList();
 
         public bool IsStopping => _loop.IsStopping;
 
@@ -90,10 +93,10 @@ namespace Artmann.Net.Server
                 "status" => Status(),
                 "players" => Players(),
                 "kick" => OnPlayer(who, Kick),
-                "ban" => ChangeFile(command, () => OnPlayer(who, Ban)),
+                "ban" => OnPlayer(who, Ban),
                 "unban" => ChangeFile(command, () => Unban(who)),
                 "promote" => OnPlayer(who, Promote),
-                "demote" => ChangeFile(command, () => Demote(who)),
+                "demote" => Demote(who),
                 "admins" => Admins(),
                 AdminCommands.Stop => Stop(),
                 _ => Commands.Find(command) != null ? _game.Execute(command, argument) : AdminResult.Refused($"Unknown command '{command}'."),
@@ -146,7 +149,18 @@ namespace Artmann.Net.Server
         private AdminResult Ban(NetPlayer player)
         {
             var address = _session.AddressOf(player.id);
-            _session.Ban(player.id);
+            try
+            {
+                _session.Ban(player.id);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                // The owner wants them gone now, saved or not. Does nothing to a link the session closed already.
+                _session.Kick(player.id);
+                return AdminResult.Refused($"Disconnected {player.name} ({address}), but they can join again: the ban could not be saved, "
+                    + $"{BanFile.FileName} can't be written ({e.Message}).");
+            }
+
             return AdminResult.Done($"Banned {player.name} ({address}).");
         }
 
@@ -174,6 +188,12 @@ namespace Artmann.Net.Server
             // The game can promote a player without a name, and the file would be refused at the next start.
             var name = _session.FindPlayer(playerId)?.name;
             if (string.IsNullOrWhiteSpace(name))
+            {
+                return false;
+            }
+
+            // It would not log them in. A game makes a new key for each promotion, so only a changed one sends this.
+            if (IsRevoked(publicKey))
             {
                 return false;
             }
@@ -214,16 +234,47 @@ namespace Artmann.Net.Server
             var player = players.FirstOrDefault();
             var name = player?.name ?? who;
             var keys = KeysToRemove(player, name);
-            var isRemoved = _setup.admins.RemoveKeys(keys);
+            var isRemoved = false;
+            Exception? failure = null;
+            try
+            {
+                isRemoved = _setup.admins.RemoveKeys(keys);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                // Whoever is on still loses it now, and can't log in with the key again.
+                failure = e;
+                _revokedKeys.AddRange(keys.Where(key => !IsRevoked(key)));
+            }
+
             var admins = _session.Players.Where(other => other.isAdmin && (other == player || keys.Any(key => IsKeyOf(other, key)))).ToList();
             foreach (var admin in admins)
             {
                 _session.RevokeAdmin(admin.id);
             }
 
+            if (failure != null)
+            {
+                return AdminResult.Refused($"{name} is no longer admin, but only until the server restarts: {AdminFile.FileName} can't be written ({failure.Message}).");
+            }
+
             return isRemoved || admins.Count > 0
-                ? AdminResult.Done($"{name} is no longer admin.")
+                ? AdminResult.Done($"{name} is no longer admin.{EntriesLeft(name)}")
                 : AdminResult.Refused($"'{who}' is not an admin. 'admins' lists them.");
+        }
+
+        // Another player's, or this one's from an earlier promotion, on another PC: with that key they are admin again.
+        private string EntriesLeft(string name)
+        {
+            var count = _setup.admins.KeysOf(name).Count;
+            if (count == 0)
+            {
+                return "";
+            }
+
+            var entries = count == 1 ? "1 other entry" : $"{count} other entries";
+            return $" {AdminFile.FileName} still has {entries} with that name, theirs or another player's. "
+                + $"To remove {(count == 1 ? "it" : "them")} too, demote '{name}' again while nobody of that name is on.";
         }
 
         private List<byte[]> KeysToRemove(NetPlayer? player, string name)
@@ -233,10 +284,10 @@ namespace Artmann.Net.Server
                 return [own];
             }
 
-            // Not on, or on without a key: only the name tells which entry. An admin by password leaves the entries
-            // that others are on with.
+            // Not on, or on without a key: only the name tells which entry. A player who is on leaves the entries that
+            // others are on with.
             var keys = _setup.admins.KeysOf(name);
-            if (player?.isAdmin == true)
+            if (player != null)
             {
                 keys.RemoveAll(key => _session.Players.Any(other => IsKeyOf(other, key)));
             }
@@ -247,6 +298,11 @@ namespace Artmann.Net.Server
         private bool IsKeyOf(NetPlayer player, byte[] key)
         {
             return _session.AdminKeyOf(player.id)?.AsSpan().SequenceEqual(key) == true;
+        }
+
+        private bool IsRevoked(byte[] key)
+        {
+            return _revokedKeys.Any(revoked => revoked.AsSpan().SequenceEqual(key));
         }
 
         private AdminResult Admins()
@@ -297,7 +353,7 @@ namespace Artmann.Net.Server
             return AdminResult.Refused($"{players.Count} players are called '{who}'. Use an id: {string.Join(", ", players.Select(player => player.id))}.");
         }
 
-        // For the commands that write bans.json or admins.json. A write that failed was rolled back.
+        // A write that failed was rolled back.
         private static AdminResult ChangeFile(string command, Func<AdminResult> run)
         {
             try
@@ -306,8 +362,13 @@ namespace Artmann.Net.Server
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
-                return AdminResult.Refused($"Could not {command}: the file can't be written ({e.Message}).");
+                return NotWritten(command, e);
             }
+        }
+
+        private static AdminResult NotWritten(string command, Exception e)
+        {
+            return AdminResult.Refused($"Could not {command}: the file can't be written ({e.Message}).");
         }
     }
 }

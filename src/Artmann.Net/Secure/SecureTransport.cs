@@ -57,8 +57,8 @@ namespace Artmann.Net
         // Client: the server proved another key than the expected one, and the link is closed. Nothing was sent to it.
         public bool IsServerKeyWrong { get; private set; }
 
-        // The link closed since this machine's own cryptography failed, and how: for the log. Null otherwise, also
-        // when the far end sent something bad.
+        // The link closed since this machine's own cryptography failed, and how: for the game's log. Null otherwise, also
+        // when the far end sent something bad. A server's links are logged by their listener.
         public string? CryptoError { get; private set; }
 
         // A server's link with no handshake left to answer in this poll (SecureListener), or nobody to answer, leaves
@@ -108,7 +108,7 @@ namespace Artmann.Net
             {
                 if (!_sending.TryEncrypt(default, message, cipher))
                 {
-                    Close();
+                    CloseBad("it used up its message numbers");
                     return;
                 }
             }
@@ -159,7 +159,7 @@ namespace Artmann.Net
             _waitingBytes += Overhead;
             if (message.Length > MaxWaitingBytes - _waitingBytes)
             {
-                Close();
+                CloseBad("too much waited for the handshake");
                 return;
             }
 
@@ -188,7 +188,7 @@ namespace Artmann.Net
                 }
             }
 
-            Close();
+            CloseBad("it sent a message that can't be decrypted");
             return false;
         }
 
@@ -211,7 +211,7 @@ namespace Artmann.Net
             _receiving = _isClient ? _handshake.ToClient : _handshake.ToServer;
             if (!isDone)
             {
-                Close();
+                CloseBad("its handshake is not a valid one");
                 return;
             }
 
@@ -245,6 +245,13 @@ namespace Artmann.Net
         {
             CryptoError = $"{exception.GetType().Name}: {exception.Message}";
             Close();
+            _listener?.OnCryptoFailed(CryptoError);
+        }
+
+        private void CloseBad(string reason)
+        {
+            Close();
+            _listener?.OnBadLink(Address, reason);
         }
 
         private void DropKeys()

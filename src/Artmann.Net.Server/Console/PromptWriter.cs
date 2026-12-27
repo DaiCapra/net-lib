@@ -118,27 +118,12 @@ namespace Artmann.Net.Server
         // The server stopped: the prompt goes and isn't drawn again.
         public void ClosePrompt()
         {
-            var isLocked = Monitor.TryEnter(Lock, CloseWaitMs);
-            try
-            {
-                if (isLocked)
-                {
-                    Flush();
-                    Erase();
-                }
-            }
-            catch (Exception)
-            {
-                // The window is gone, and the prompt with it.
-            }
-            finally
-            {
-                _isClosed = true;
-                if (isLocked)
-                {
-                    Monitor.Exit(Lock);
-                }
-            }
+            _isClosed = true;
+
+            // On a thread of its own: both the lock and the write itself can wait for as long as the window blocks.
+            var eraser = new Thread(ErasePrompt) { IsBackground = true, Name = "Server console end" };
+            eraser.Start();
+            eraser.Join(CloseWaitMs);
         }
 
         // A line above the prompt, then the prompt again.
@@ -157,6 +142,22 @@ namespace Artmann.Net.Server
             var line = _pending.ToString();
             _pending.Clear();
             PrintAbove(line);
+        }
+
+        private void ErasePrompt()
+        {
+            try
+            {
+                lock (Lock)
+                {
+                    Flush();
+                    Erase();
+                }
+            }
+            catch (Exception)
+            {
+                // The window is gone, and the prompt with it.
+            }
         }
 
         private void Erase()

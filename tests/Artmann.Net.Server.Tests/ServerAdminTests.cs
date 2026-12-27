@@ -155,10 +155,10 @@ namespace Artmann.Net.Server.Tests
         {
             var client = Join();
             var isDemoted = false;
-            byte[] key = null;
+            var hasKey = false;
             client.AdminChanged += state =>
             {
-                key ??= state.key;
+                hasKey |= state.key != null;
                 isDemoted |= !state.isAdmin;
             };
 
@@ -167,10 +167,13 @@ namespace Artmann.Net.Server.Tests
             Frames(() => isDemoted);
             var isRefused = false;
             client.AdminChanged += state => isRefused |= state.isKeyLogin && !state.isAdmin;
-            client.LoginAdminKey(key);
+
+            // Behind the promotion's key, so once this is refused the server has read that one too.
+            client.LoginAdminKey(new PasswordProof().NewAdminKeys().privateKey);
             Frames(() => isRefused);
 
             Assert.That(setup.admins.Admins, Is.Empty);
+            Assert.That(hasKey, Is.False);
         }
 
         // The game can promote on its own, and the file would be refused at the next start.
@@ -255,6 +258,105 @@ namespace Artmann.Net.Server.Tests
             Frames(() => !byPassword.IsAdmin);
             Assert.That(promoted.IsAdmin, Is.True);
             Assert.That(AdminFile.Load(folder).Keys.Single(), Is.EqualTo(key));
+        }
+
+        [Test]
+        public void Demote_Of_A_Player_Without_Admin_Leaves_The_Admin_Of_The_Same_Name()
+        {
+            var admin = Join("Sam");
+            var key = Promoted(admin, "Sam").publicKey;
+            var stranger = Join("Sam");
+
+            var result = Admin.Execute("demote", stranger.PlayerId.ToString());
+
+            Assert.That(result.ok, Is.False);
+            Assert.That(result.message, Does.Contain("is not an admin"));
+            Assert.That(game.Session.FindPlayer(admin.PlayerId).isAdmin, Is.True);
+            Assert.That(AdminFile.Load(folder).Keys.Single(), Is.EqualTo(key));
+        }
+
+        // Promoted on two PCs: only the key they are on with goes, and the owner is told of the other.
+        [Test]
+        public void Demote_Tells_Of_Entries_That_Are_Left()
+        {
+            var oldKey = new PasswordProof().NewAdminKeys().publicKey;
+            setup.admins.Add("Sam", oldKey);
+            var client = Join("Sam");
+            Promoted(client, "Sam");
+
+            var first = Admin.Execute("demote", "Sam");
+            Assert.That(first.ok, Is.True);
+            Assert.That(first.message, Does.StartWith("Sam is no longer admin.").And.Contain("1 other entry"));
+            Assert.That(AdminFile.Load(folder).Keys.Single(), Is.EqualTo(oldKey));
+
+            client.Disconnect();
+            Frames(() => game.Session.Players.Count == 0);
+            Assert.That(Admin.Execute("demote", "Sam").message, Is.EqualTo("Sam is no longer admin."));
+            Assert.That(AdminFile.Load(folder).Admins, Is.Empty);
+        }
+
+        [Test]
+        public void Demote_That_Can_Not_Be_Written_Still_Holds_For_Now()
+        {
+            var client = Join();
+            Promoted(client, "Client");
+            Directory.CreateDirectory(Path.Combine(folder, AdminFile.FileName + ".tmp"));
+
+            var result = Admin.Execute("demote", "Client");
+            Frames(() => !client.IsAdmin);
+
+            Assert.That(result.ok, Is.False);
+            Assert.That(result.message, Does.Contain("only until the server restarts").And.Contain(AdminFile.FileName));
+            Assert.That(AdminFile.Load(folder).Admins, Has.Count.EqualTo(1));
+        }
+
+        // The entry is still in the file, but its key must not log them right back in.
+        [TestCase(true)]
+        [TestCase(false)]
+        public void Key_Of_A_Demote_That_Can_Not_Be_Written_Logs_Nobody_In(bool isOn)
+        {
+            var client = Join();
+            var (key, publicKey) = Promoted(client, "Client");
+            if (!isOn)
+            {
+                client.Disconnect();
+                Frames(() => game.Session.Players.Count == 0);
+            }
+
+            var blocker = Path.Combine(folder, AdminFile.FileName + ".tmp");
+            Directory.CreateDirectory(blocker);
+            Assert.That(Admin.Execute("demote", "Client").message, Does.Contain("only until the server restarts"));
+
+            client = isOn ? client : Join();
+            Frames(() => !client.IsAdmin);
+            bool? isTaken = null;
+            client.AdminChanged += state => isTaken = state.isKeyLogin ? state.isAdmin : isTaken;
+            client.LoginAdminKey(key);
+            Frames(() => isTaken != null);
+            Assert.That(isTaken, Is.False);
+            Assert.That(Admin.KeyGiven(client.PlayerId, publicKey), Is.False);
+
+            // Once the file can be written, a promotion and a demotion work as ever.
+            Directory.Delete(blocker);
+            var newKey = Promoted(client, "Client").publicKey;
+            Assert.That(Admin.Keys.Single(), Is.EqualTo(newKey));
+            Assert.That(Admin.Execute("demote", "Client").message, Does.Contain("1 other entry"));
+            Assert.That(Admin.Execute("demote", "Client").ok, Is.True);
+            Assert.That(AdminFile.Load(folder).Admins, Is.Empty);
+        }
+
+        [Test]
+        public void Ban_That_Can_Not_Be_Written_Still_Disconnects()
+        {
+            Join();
+            Directory.CreateDirectory(Path.Combine(folder, BanFile.FileName + ".tmp"));
+
+            var result = Admin.Execute("ban", "Client");
+            Frames(() => game.Session.Players.Count == 0);
+
+            Assert.That(result.ok, Is.False);
+            Assert.That(result.message, Does.StartWith("Disconnected Client").And.Contain("could not be saved"));
+            Assert.That(setup.bans.Addresses, Is.Empty);
         }
 
         [TestCase("kick")]

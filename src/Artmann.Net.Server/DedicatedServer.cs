@@ -9,6 +9,9 @@ namespace Artmann.Net.Server
         // Windows ends a closing console a few seconds after asking, saved or not.
         private const int MaxShutdownWaitMs = 4500;
 
+        // The listener closes its socket within about a second of its stop; longer, and the server goes on without it.
+        private const int MaxListenerStopMs = 3000;
+
         // The last work can queue more, but not without end.
         private const int MaxLastPumps = 10;
 
@@ -80,6 +83,7 @@ namespace Artmann.Net.Server
                     Channel.Open(_setup.id, _setup.folder);
                 }
 
+                WarnOfOpenKey();
                 Listen();
                 _logger.Log(LogLevel.Info, "Type help for the commands.");
 
@@ -119,7 +123,9 @@ namespace Artmann.Net.Server
         {
             Channel.Dispose();
             _ownMainThread?.Dispose();
-            _ended.Dispose();
+
+            // Not disposed: a signal's handler can still come to StopAndWait. It holds nothing that needs it.
+            _ended.Set();
         }
 
         public void Stop()
@@ -147,7 +153,7 @@ namespace Artmann.Net.Server
             }
 
             _listener = listener;
-            _game.Session.Listen(new SecureListener(listener, _setup.key), new NetHostSettings
+            _game.Session.Listen(new SecureListener(listener, _setup.key, _logger), new NetHostSettings
             {
                 maxPlayers = config.maxPlayers,
                 maxWorldUploads = config.maxWorldUploads,
@@ -170,11 +176,49 @@ namespace Artmann.Net.Server
             config.wasServerUp = true;
         }
 
-        // Before the process ends: LiteNetLib's threads would keep it alive.
+        // Before the process ends: LiteNetLib's threads would keep it alive. An error of the game's, which hears of each
+        // player who leaves, is only logged.
         public void StopListening()
         {
-            _game.Session.Stop();
-            _listener = null;
+            try
+            {
+                StopSession();
+            }
+            finally
+            {
+                // The session stops it too, unless an error cut that short. Its socket stays a moment for the players to
+                // hear of the close: the port must be free before 'stop' is answered.
+                _listener?.Stop();
+                _listener?.WaitUntilStopped(MaxListenerStopMs);
+                _listener = null;
+            }
+        }
+
+        // A stop that failed goes on with the players left, so each is told. It fails once a player at most.
+        private void StopSession()
+        {
+            for (var tries = _game.Session.ClientCount + 1; tries > 0; tries--)
+            {
+                try
+                {
+                    _game.Session.Stop();
+                    return;
+                }
+                catch (Exception e)
+                {
+                    _logger.Log(LogLevel.Error, $"The game failed as the players were sent away: {e}");
+                }
+            }
+        }
+
+        // Whoever has the key can pass for this server.
+        private void WarnOfOpenKey()
+        {
+            if (_setup.folder != null && ServerKeyFile.IsOpenToOthers(_setup.folder))
+            {
+                var path = Path.Combine(_setup.folder, ServerKeyFile.FileName);
+                _logger.Log(LogLevel.Warn, $"Other users of this machine can read {ServerKeyFile.FileName}, the server's secret key. Run: chmod 600 \"{path}\"");
+            }
         }
 
         // The world is saved by now: an error here is only logged, and the rest still runs.

@@ -90,6 +90,21 @@ namespace Artmann.Net.Tests
             Assert.That(Received(link, NetMessageKind.SnapshotPart).Count, Is.EqualTo(4));
         }
 
+        // The UDP link's frame is 64 KB. A part that spills into a second one halves the download's speed.
+        [Test]
+        public void Part_That_Does_Not_Compress_Fits_In_One_Frame_Of_The_Link()
+        {
+            const int linkFrameBytes = 64 * 1024;
+            const int sealedBytes = 16;
+            var world = new byte[1024 * 1024];
+            new Random(1).NextBytes(world);
+
+            var part = PartAssembly.Split(world, new NetLimits().snapshotPartBytes).First();
+            var message = frames.Encode(NetMessageKind.SnapshotPart, part);
+
+            Assert.That(new MessageSplitter(linkFrameBytes, int.MaxValue).FrameCount(message.Length + sealedBytes), Is.EqualTo(1));
+        }
+
         [Test]
         public void Client_Refuses_A_World_Over_Its_Set_Size()
         {

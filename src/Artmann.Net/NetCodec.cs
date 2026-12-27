@@ -8,10 +8,11 @@ namespace Artmann.Net
     // nothing to declare; a record goes as its parameters. What the sessions use when they are given no other.
     public sealed class NetCodec : INetCodec
     {
-        // For the game's own state, and what a client reads from its host.
+        // For the game's own state, and what a client reads from its host. Nesting has MessagePack's limit (500
+        // levels) here too: bytes nested deeper throw, before they could overflow the stack.
         public static readonly NetCodec Default = new(MessagePackSecurity.TrustedData);
 
-        // For what a client sent: maps keyed for the worst case can't slow the reader down, and nesting has a limit.
+        // For what a client sent: maps keyed for the worst case can't slow the reader down.
         // The maps it reads stay slower than Default's, so it is not for a world. The host's session reads
         // commands and messages with it.
         public static readonly NetCodec Untrusted = new(MessagePackSecurity.UntrustedData);

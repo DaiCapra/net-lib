@@ -137,10 +137,129 @@ namespace Artmann.Net.Tests
             Promote(client);
             _admin.keepsKeys = false;
 
-            Promote(client);
+            TryPromote(client);
 
             Assert.That(host.AdminKeyOf(client.session.PlayerId), Is.EqualTo(_admin.keys.Single()));
             Assert.That(client.session.IsAdmin, Is.True);
+        }
+
+        // The admin could not write it, or the session didn't take it.
+        [TestCase(true)]
+        [TestCase(false)]
+        public void Key_That_Was_Not_Stored_Does_Not_Reach_The_Game(bool isRefusedByAdmin)
+        {
+            var client = Join();
+            var old = Promote(client);
+            _admin.keepsKeys = !isRefusedByAdmin;
+            if (!isRefusedByAdmin)
+            {
+                // Read before the client's own.
+                SendKey(2, new byte[32]);
+            }
+
+            Assert.That(TryPromote(client), Is.Null);
+            Assert.That(client.session.IsAdmin, Is.True);
+            client.session.Disconnect();
+
+            Assert.That(KeyLogin(Join(), old), Is.True);
+        }
+
+        [Test]
+        public void Promoting_Again_Replaces_The_Key_Once_Stored()
+        {
+            var client = Join();
+            var old = Promote(client);
+            var changes = new List<NetAdminState>();
+            var answers = new List<int>();
+            client.session.AdminChanged += state =>
+            {
+                changes.Add(state);
+                answers.Add(_link.received.Count(IsKeyAnswer));
+            };
+
+            host.GrantAdmin(client.session.PlayerId);
+            Frames(3);
+
+            // Admin first, and the key with the answer: the second one on this link.
+            Assert.That(changes.Select(state => state.isAdmin), Is.EqualTo(new[] { true, true }));
+            Assert.That(changes[0].key, Is.Null);
+            Assert.That(changes[1].key, Is.Not.Null.And.Not.EqualTo(old));
+            Assert.That(answers, Is.EqualTo(new[] { 1, 2 }));
+
+            _admin.keys.RemoveAt(0);
+            host.RevokeAdmin(client.session.PlayerId);
+            Assert.That(KeyLogin(client, changes[1].key), Is.True);
+        }
+
+        // Of an earlier promotion, of one that never was, and the number of a session without one.
+        [TestCase(0)]
+        [TestCase(1)]
+        [TestCase(3)]
+        public void Answer_To_Another_Ask_Is_Ignored(int ask)
+        {
+            var client = Join();
+            Promote(client);
+            _link.change = frame => IsKeyAnswer(frame) ? KeyAnswer(ask) : frame;
+
+            Assert.That(TryPromote(client), Is.Null);
+            Assert.That(client.session.State, Is.EqualTo(NetClientState.Joined));
+
+            // The right one still counts.
+            byte[] key = null;
+            client.session.AdminChanged += state => key = state.key;
+            _link.change = frame => frames.KindOf(frame) == NetMessageKind.AdminState ? KeyAnswer(2) : frame;
+            host.RevokeAdmin(client.session.PlayerId);
+            Frames(1);
+            Assert.That(key, Is.Not.Null);
+        }
+
+        [Test]
+        public void Answer_That_Nobody_Waits_For_Is_Ignored()
+        {
+            var client = Join();
+            var changes = 0;
+            client.session.AdminChanged += _ => changes++;
+            _link.change = frame => frames.KindOf(frame) == NetMessageKind.AdminState ? KeyAnswer(0) : frame;
+
+            host.RevokeAdmin(client.session.PlayerId);
+            Frames(2);
+
+            Assert.That(_link.received.Count(IsKeyAnswer), Is.EqualTo(1));
+            Assert.That(changes, Is.Zero);
+            Assert.That(client.session.State, Is.EqualTo(NetClientState.Joined));
+        }
+
+        [Test]
+        public void Key_Of_An_Earlier_Link_Is_Forgotten()
+        {
+            var client = Join();
+            byte[] key = null;
+            client.session.AdminChanged += state => key = state.key ?? key;
+            host.GrantAdmin(client.session.PlayerId);
+            client.session.Update(0f);
+            Assert.That(client.session.IsAdmin, Is.True);
+
+            client.session.Connect(OpenLink(), "Client");
+            FramesUntil(() => client.session.State == NetClientState.Ready);
+            client.session.LoadWorld();
+            _link.change = frame => frames.KindOf(frame) == NetMessageKind.AdminState ? KeyAnswer(1) : frame;
+            host.RevokeAdmin(client.session.PlayerId);
+            Frames(2);
+
+            Assert.That(_link.received.Count(IsKeyAnswer), Is.EqualTo(1));
+            Assert.That(key, Is.Null);
+        }
+
+        // Nothing where the message should be.
+        [Test]
+        public void Answer_That_Can_Not_Be_Read_Ends_The_Session()
+        {
+            var client = Join();
+            _link.change = frame => IsKeyAnswer(frame) ? frames.Encode<AdminKeyAnswerMessage>(NetMessageKind.AdminKeyAnswer, null) : frame;
+
+            Assert.That(TryPromote(client), Is.Null);
+
+            Assert.That(client.session.State, Is.EqualTo(NetClientState.Disconnected));
         }
 
         [Test]
@@ -149,7 +268,7 @@ namespace Artmann.Net.Tests
             var client = Join();
             _admin.onKeyGiven = playerId => host.RevokeAdmin(playerId);
 
-            Promote(client);
+            Assert.That(TryPromote(client), Is.Null);
 
             Assert.That(host.AdminKeyOf(client.session.PlayerId), Is.Null);
             Assert.That(client.session.IsAdmin, Is.False);
@@ -227,13 +346,20 @@ namespace Artmann.Net.Tests
 
         private byte[] Promote(Client client)
         {
+            var key = TryPromote(client);
+            Assert.That(key, Is.Not.Null);
+            return key;
+        }
+
+        // The key the game got to keep, or null.
+        private byte[] TryPromote(Client client)
+        {
             byte[] key = null;
             void Keep(NetAdminState state) => key = state.key ?? key;
             client.session.AdminChanged += Keep;
             host.GrantAdmin(client.session.PlayerId);
             Frames(3);
             client.session.AdminChanged -= Keep;
-            Assert.That(key, Is.Not.Null);
             return key;
         }
 
@@ -258,6 +384,16 @@ namespace Artmann.Net.Tests
         private void SendKey(int ask)
         {
             SendKey(ask, _proof.NewAdminKeys().publicKey);
+        }
+
+        private bool IsKeyAnswer(byte[] frame)
+        {
+            return frames.KindOf(frame) == NetMessageKind.AdminKeyAnswer;
+        }
+
+        private byte[] KeyAnswer(int ask)
+        {
+            return frames.Encode(NetMessageKind.AdminKeyAnswer, new AdminKeyAnswerMessage { ask = ask, isStored = true });
         }
 
         private static bool Holds(byte[] frame, byte[] bytes)

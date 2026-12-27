@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Sockets;
 using Artmann.Net.Tests;
 using LiteNetLib;
 
@@ -158,6 +159,123 @@ namespace Artmann.Net.LiteNet.Tests
             Assert.That(_client.IsConnected, Is.False);
         }
 
+        [Test]
+        public void Connector_Connects_Once()
+        {
+            Connect();
+
+            Assert.Throws<InvalidOperationException>(() => _client.Connect("127.0.0.1", _listener.Port));
+        }
+
+        [Test]
+        public void Connector_That_Failed_Or_Was_Closed_Does_Not_Connect()
+        {
+            var closed = new LiteNetConnector(Key);
+            closed.Close();
+            _client.Connect("127.0.0.1", 70000);
+
+            Assert.Throws<InvalidOperationException>(() => closed.Connect("127.0.0.1", _listener.Port));
+            Assert.Throws<InvalidOperationException>(() => _client.Connect("127.0.0.1", _listener.Port));
+            Assert.That(_client.IsRunning, Is.False);
+        }
+
+        [Test]
+        public void Slow_Lookup_Does_Not_Hold_Up_Connect()
+        {
+            using var lookup = new LookupConnector(IPAddress.Loopback);
+            try
+            {
+                // It would wait for the lookup, which ends only below.
+                Assert.That(lookup.Connect("host", _listener.Port), Is.True);
+                lookup.Send(new byte[] { 7 });
+                Assert.That(lookup.TryReceive(out _), Is.False);
+                Assert.That(lookup.IsConnected, Is.True);
+
+                lookup.EndLookup();
+                ITransport hostEnd = null;
+                byte[] message = null;
+                PollUntil(() =>
+                {
+                    lookup.TryReceive(out _);
+                    return hostEnd != null || _listener.TryAccept(out hostEnd);
+                });
+                Assert.That(hostEnd, Is.Not.Null, "the client did not connect");
+                PollUntil(() => hostEnd.TryReceive(out message));
+
+                Assert.That(message, Is.EqualTo(new byte[] { 7 }));
+            }
+            finally
+            {
+                lookup.Close();
+            }
+        }
+
+        [Test]
+        public void Host_Name_Nobody_Knows_Closes_The_Link()
+        {
+            using var lookup = new LookupConnector(null);
+            lookup.Connect("host", _listener.Port);
+            Assert.That(lookup.IsConnected, Is.True);
+
+            lookup.EndLookup();
+            PollUntil(() =>
+            {
+                lookup.TryReceive(out _);
+                return !lookup.IsConnected;
+            });
+
+            Assert.That(lookup.IsConnected, Is.False);
+            Assert.That(lookup.IsRunning, Is.False);
+        }
+
+        [Test]
+        public void Close_During_The_Lookup_Leaves_Nothing_Behind()
+        {
+            using var lookup = new LookupConnector(IPAddress.Loopback);
+            lookup.Connect("host", _listener.Port);
+
+            lookup.Close();
+            Assert.That(lookup.IsRunning, Is.False);
+
+            lookup.EndLookup();
+            ITransport hostEnd = null;
+            for (var i = 0; i < 50; i++)
+            {
+                lookup.TryReceive(out _);
+                _listener.Poll();
+                _listener.TryAccept(out hostEnd);
+                Thread.Sleep(2);
+            }
+
+            Assert.That(hostEnd, Is.Null);
+            Assert.That(lookup.IsRunning, Is.False);
+        }
+
+        // The sum of the two would wrap, and every message would be too long.
+        [Test]
+        public void No_Message_Limit_And_Room_For_A_Wrapper_Still_Takes_Messages()
+        {
+            var limits = new NetLimits { maxClientMessageBytes = int.MaxValue, maxHostMessageBytes = int.MaxValue };
+            _listener.Stop();
+            _listener = new LiteNetListener(Key, limits, SecureTransport.Overhead);
+            Assert.That(_listener.Start(0, localOnly: true), Is.True, "could not open a UDP port");
+            _client = new LiteNetConnector(Key, limits, SecureTransport.Overhead);
+            var hostEnd = Connect();
+            byte[] atHost = null;
+            byte[] atClient = null;
+
+            _client.Send(new byte[] { 1 });
+            PollUntil(() => hostEnd.TryReceive(out atHost));
+            hostEnd.Send(new byte[] { 2 });
+            for (var i = 0; i < MaxPolls && !_client.TryReceive(out atClient); i++)
+            {
+                Thread.Sleep(2);
+            }
+
+            Assert.That(atHost, Is.EqualTo(new byte[] { 1 }));
+            Assert.That(atClient, Is.EqualTo(new byte[] { 2 }));
+        }
+
         // The far end says how many packets a frame has, and memory is taken for them all.
         [Test]
         public void Frame_In_More_Packets_Than_Ours_Is_Dropped()
@@ -261,6 +379,42 @@ namespace Artmann.Net.LiteNet.Tests
             protected override IEnumerable<IPAddress> Resolve(string host)
             {
                 return new[] { IPAddress.Parse("127.0.0.2"), IPAddress.Loopback };
+            }
+        }
+
+        // The test says when its lookup ends.
+        private sealed class LookupConnector : LiteNetConnector, IDisposable
+        {
+            private readonly ManualResetEventSlim _end = new();
+            private readonly IPAddress _address;
+
+            // address: null is a name nobody knows.
+            public LookupConnector(IPAddress address)
+                : base(Key)
+            {
+                _address = address;
+            }
+
+            public void EndLookup()
+            {
+                _end.Set();
+            }
+
+            public void Dispose()
+            {
+                _end.Set();
+            }
+
+            protected override bool Open(int port, bool localOnly)
+            {
+                return base.Open(port, localOnly: true);
+            }
+
+            protected override IEnumerable<IPAddress> Resolve(string host)
+            {
+                // A test that failed must not hang here.
+                _end.Wait(TimeSpan.FromSeconds(10));
+                return _address != null ? new[] { _address } : throw new SocketException((int)SocketError.HostNotFound);
             }
         }
 

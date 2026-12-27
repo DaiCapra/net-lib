@@ -45,6 +45,15 @@ namespace Artmann.Net.Server.Tests
             Assert.That(logger.lines, Has.None.StartsWith("Error"));
         }
 
+        // .NET gives some read errors as another exception. Out of the reading thread it would end the process.
+        [Test]
+        public void Input_That_Breaks_Is_Logged()
+        {
+            server.Console.Listen(new BrokenReader());
+
+            Frames(() => logger.lines.Contains("Warn The console stopped reading: no access"));
+        }
+
         // A player's name can hold spaces, so the one argument is the rest of the line.
         [Test]
         public void Argument_Takes_The_Rest_Of_The_Line()
@@ -115,6 +124,14 @@ namespace Artmann.Net.Server.Tests
             Assert.That(() => server.Console.Execute("mode Up"), Throws.Nothing);
             Assert.That(() => server.Console.Execute("nonsense"), Throws.Nothing);
             Assert.That(game.log, Does.Contain("mode Up"));
+        }
+
+        private class BrokenReader : TextReader
+        {
+            public override string ReadLine()
+            {
+                throw new UnauthorizedAccessException("no access");
+            }
         }
     }
 }

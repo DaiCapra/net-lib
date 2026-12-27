@@ -176,6 +176,98 @@ namespace Artmann.Net.Server.Tests
             Assert.That(logger.lines, Has.Some.StartsWith("Error").And.Some.Contains("boom"));
         }
 
+        [Test]
+        public void Work_That_Fails_During_The_Save_Does_Not_Cut_It_Off()
+        {
+            var isWritten = false;
+            game.onFrame = loop.Stop;
+            game.onSave = () => isWritten = WriteWithFailingWork();
+
+            Assert.That(server.Run(), Is.True);
+
+            Assert.That(isWritten, Is.True);
+            Assert.That(logger.lines, Has.Some.StartsWith("Error").And.Some.Contains("stray"));
+        }
+
+        [Test]
+        public void Work_That_Fails_During_The_Crash_Save_Does_Not_Cut_It_Off()
+        {
+            game.onFrame = () => throw new InvalidOperationException("boom");
+            game.onSave = () => WriteWithFailingWork();
+
+            Assert.That(server.Run(), Is.False);
+
+            Assert.That(loop.IsCrashSaved, Is.True);
+            Assert.That(logger.lines, Has.Some.Contains("boom").And.Some.Contains("stray"));
+        }
+
+        // The world is broken, and a 'save' would put it over a good one.
+        [Test]
+        public void Commands_Are_Refused_During_The_Crash_Save()
+        {
+            AdminResult save = null;
+            game.onFrame = () => throw new InvalidOperationException("boom");
+            game.onSave = () => save = server.Admin.Execute("save", null);
+
+            Assert.That(server.Run(), Is.False);
+
+            Assert.That(save.message, Is.EqualTo("The server is stopping."));
+            Assert.That(game.log, Has.None.EqualTo("save"));
+        }
+
+        [Test]
+        public void Game_That_Fails_As_Players_Leave_Does_Not_Keep_The_Port_Or_The_Result()
+        {
+            server.Listen();
+            var port = server.Port;
+            var clients = new[] { Join("Ann"), Join("Bob") };
+            var left = 0;
+            game.Session.PlayerLeft += (_, _) =>
+            {
+                left++;
+                throw new InvalidOperationException("boom");
+            };
+
+            Assert.That(server.StopListening, Throws.Nothing);
+
+            Assert.That(left, Is.EqualTo(clients.Length));
+            Assert.That(server.Port, Is.Zero);
+            Assert.That(game.Session.IsListening, Is.False);
+            Assert.That(logger.lines.Count(line => line.StartsWith("Error") && line.Contains("boom")), Is.EqualTo(clients.Length));
+            Assert.That(() => new UdpClient(new IPEndPoint(IPAddress.Loopback, port)).Dispose(), Throws.Nothing.After(2000, 50));
+        }
+
+        // A second Ctrl+C as the run ends.
+        [Test]
+        public void Signal_After_The_End_Does_Nothing()
+        {
+            var own = new DedicatedServer(game, setup, logger);
+            game.onFrame = own.Stop;
+            own.Run();
+            own.Dispose();
+
+            Assert.That(own.StopAndWait, Throws.Nothing);
+        }
+
+        [Test]
+        [Platform(Exclude = "Win")]
+        public void Key_Others_Can_Read_Is_Warned_Of()
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                return;
+            }
+
+            setup.key = ServerKeyFile.Load(folder);
+            var path = Path.Combine(folder, ServerKeyFile.FileName);
+            File.SetUnixFileMode(path, File.GetUnixFileMode(path) | UnixFileMode.OtherRead);
+            game.onFrame = loop.Stop;
+
+            server.Run();
+
+            Assert.That(logger.lines, Has.Some.StartsWith("Warn").And.Some.Contains("chmod 600"));
+        }
+
         // A script that restarts the server waits for the answer to 'stop'.
         [Test]
         public void Port_Is_Free_When_Stop_Is_Answered()
@@ -205,6 +297,15 @@ namespace Artmann.Net.Server.Tests
             server.Run();
 
             Assert.That(SynchronizationContext.Current, Is.SameAs(loop.MainThread));
+        }
+
+        // A save as a game does it: it waits for its write, while other work on the queue fails.
+        private bool WriteWithFailingWork()
+        {
+            var write = new TaskCompletionSource<bool>();
+            loop.MainThread.Post(_ => throw new InvalidOperationException("stray"), null);
+            loop.MainThread.Post(_ => write.SetResult(true), null);
+            return loop.MainThread.Wait(write.Task);
         }
     }
 }

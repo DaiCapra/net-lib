@@ -32,7 +32,7 @@ namespace Artmann.Net.Server
         // After a crash: whether the world made it into the crash slot.
         public bool IsCrashSaved { get; private set; }
 
-        // Stop was asked for: the world is saved next, so nothing more should change it.
+        // Stop was asked for, or a frame broke: the world is saved next, so nothing more should change it.
         public bool IsStopping => _isStopping;
 
         public void Stop()
@@ -60,6 +60,7 @@ namespace Artmann.Net.Server
             catch (Exception e)
             {
                 _logger.Log(LogLevel.Error, $"The server crashed: {e}");
+                _isStopping = true;
                 SaveAfterCrash();
                 return false;
             }
@@ -90,6 +91,12 @@ namespace Artmann.Net.Server
             catch (Exception e)
             {
                 _logger.Log(LogLevel.Error, $"Could not save after the crash: {e}");
+            }
+
+            // No Pump comes to throw these.
+            while (MainThread.TakeFailure() is { } failure)
+            {
+                _logger.Log(LogLevel.Error, $"Work that ran during the save after the crash failed: {failure}");
             }
         }
     }

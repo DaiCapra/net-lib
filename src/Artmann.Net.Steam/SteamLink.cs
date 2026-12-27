@@ -8,7 +8,7 @@ namespace Artmann.Net.Steam
     // several frames (MessageSplitter) and are put back together on the way in. The address
     // is the other player's Steam ID, so bans and cooldowns follow the account.
     // Steam takes only so much unsent data per connection; what doesn't fit waits in a
-    // backlog that Flush hands over as Steam sends.
+    // backlog that HandOver gives it as it sends.
     public class SteamLink : ITransport
     {
         // A NetDisconnectReason travels as Steam's end reason, counted from here.
@@ -21,9 +21,8 @@ namespace Artmann.Net.Steam
         // Long enough for one frame on a very slow line.
         public const int StallMs = 60 * 1000;
 
-        // Both ends of Steam's send rate, in bytes a second. Steam takes the same for both as a fixed rate, and can
-        // take zero as its slowest one (1 KB/s) instead of as no limit.
-        private const int SendRateBytes = 4 * 1024 * 1024;
+        // What one link sends at most, in bytes a second (SendRateBytes on the listener and the connector).
+        public const int DefaultSendRateBytes = 4 * 1024 * 1024;
 
         // The backlog holds a whole world, sent at once, and this much more. Past that the link closes.
         private const int BacklogRoomBytes = 64 * 1024 * 1024;
@@ -73,21 +72,30 @@ namespace Artmann.Net.Steam
         {
             get
             {
-                var status = new SteamNetConnectionRealTimeStatus_t();
-                var lane = new SteamNetConnectionRealTimeLaneStatus_t();
-                var isRead = SteamNetworkingSockets.GetConnectionRealTimeStatus(_connection, ref status, 0, ref lane) == EResult.k_EResultOK;
-                return isRead ? status.m_nPing : 0;
+                try
+                {
+                    var status = new SteamNetConnectionRealTimeStatus_t();
+                    var lane = new SteamNetConnectionRealTimeLaneStatus_t();
+                    var isRead = SteamNetworkingSockets.GetConnectionRealTimeStatus(_connection, ref status, 0, ref lane) == EResult.k_EResultOK;
+                    return isRead ? status.m_nPing : 0;
+                }
+                catch (Exception exception) when (IsNoSteam(exception))
+                {
+                    return 0;
+                }
             }
         }
 
-        // The options for a listen socket or a connection: its links get these too.
-        public static SteamNetworkingConfigValue_t[] Options(NetLimits limits)
+        // The options for a listen socket or a connection: its links get these too. The send rate goes to both ends of
+        // Steam's: it takes the same for both as a fixed rate, and can take zero as its slowest one (1 KB/s) instead
+        // of as no limit.
+        public static SteamNetworkingConfigValue_t[] Options(NetLimits limits, int sendRateBytes = DefaultSendRateBytes)
         {
             return new[]
             {
                 IntOption(ESteamNetworkingConfigValue.k_ESteamNetworkingConfig_SendBufferSize, SendBufferBytes),
-                IntOption(ESteamNetworkingConfigValue.k_ESteamNetworkingConfig_SendRateMin, SendRateBytes),
-                IntOption(ESteamNetworkingConfigValue.k_ESteamNetworkingConfig_SendRateMax, SendRateBytes),
+                IntOption(ESteamNetworkingConfigValue.k_ESteamNetworkingConfig_SendRateMin, sendRateBytes),
+                IntOption(ESteamNetworkingConfigValue.k_ESteamNetworkingConfig_SendRateMax, sendRateBytes),
                 IntOption(ESteamNetworkingConfigValue.k_ESteamNetworkingConfig_TimeoutConnected, limits.disconnectTimeoutMs),
             };
         }
@@ -112,8 +120,18 @@ namespace Artmann.Net.Steam
             }
         }
 
-        // Hands waiting frames to Steam as it makes room. Call every frame.
+        // Steam keeps a small message back for a moment, to send more with it; this sends it now.
         public void Flush()
+        {
+            HandOver();
+            if (!_closed && !_isLost)
+            {
+                FlushInSteam();
+            }
+        }
+
+        // Hands waiting frames to Steam as it makes room. Call every frame.
+        internal void HandOver()
         {
             while (!_closed && !_isLost && _backlog.TryPeek(out var frame) && TrySend(frame, frame.Length))
             {
@@ -223,7 +241,7 @@ namespace Artmann.Net.Steam
             return false;
         }
 
-        // The clock of StallMs. Virtual, like the two calls to Steam below, for tests without Steam.
+        // The clock of StallMs. Virtual, like the calls to Steam below, for tests without Steam.
         protected virtual long NowMs => Environment.TickCount64;
 
         protected virtual EResult SendToSteam(byte[] buffer, int length)
@@ -248,12 +266,29 @@ namespace Artmann.Net.Steam
             }
         }
 
-        // Steam may have shut down first, and its connections with it.
-        protected virtual void CloseInSteam(int code, bool linger)
+        protected virtual void FlushInSteam()
         {
             try
             {
-                SteamNetworkingSockets.CloseConnection(_connection, code, "closed", linger);
+                SteamNetworkingSockets.FlushMessagesOnConnection(_connection);
+            }
+            catch (Exception exception) when (IsNoSteam(exception))
+            {
+                MarkDisconnected();
+            }
+        }
+
+        protected virtual void CloseInSteam(int code, bool linger)
+        {
+            CloseConnection(_connection, code, "closed", linger);
+        }
+
+        // Steam may have shut down first, and its connections with it.
+        internal static void CloseConnection(HSteamNetConnection connection, int code, string? debug, bool linger)
+        {
+            try
+            {
+                SteamNetworkingSockets.CloseConnection(connection, code, debug, linger);
             }
             catch (Exception exception) when (IsNoSteam(exception))
             {

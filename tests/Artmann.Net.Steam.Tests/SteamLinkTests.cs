@@ -135,11 +135,113 @@ namespace Artmann.Net.Steam.Tests
             Assert.That(link.IsConnected, Is.False);
         }
 
+        [Test]
+        public void Flush_Hands_Over_The_Backlog_Then_Asks_Steam_To_Send()
+        {
+            _link.answer = EResult.k_EResultLimitExceeded;
+            _link.Send(new byte[10]);
+            _link.answer = EResult.k_EResultOK;
+
+            _link.Flush();
+
+            Assert.That(_link.BytesSent, Is.GreaterThan(10));
+            Assert.That(_link.sentWhenFlushed, Is.EqualTo(_link.sent));
+        }
+
+        [Test]
+        public void Closed_Link_Is_Not_Flushed()
+        {
+            _link.Close();
+
+            _link.Flush();
+
+            Assert.That(_link.sentWhenFlushed, Is.Null);
+        }
+
+        [Test]
+        public void Flush_After_Steam_Shut_Down_Closes_The_Link()
+        {
+            var link = new SteamLink(default, 76561198000000101, 1024);
+
+            Assert.DoesNotThrow(link.Flush);
+            Assert.That(link.IsConnected, Is.False);
+        }
+
+        [Test]
+        public void Read_After_Steam_Shut_Down_Closes_The_Link()
+        {
+            var link = new SteamLink(default, 76561198000000101, 1024);
+            var reader = new SteamMessageReader();
+
+            Assert.DoesNotThrow(() => reader.ReadAll(default(HSteamNetConnection), link));
+            Assert.That(link.IsConnected, Is.False);
+        }
+
+        [Test]
+        public void Read_Of_A_Host_After_Steam_Shut_Down_Closes_Every_Link()
+        {
+            var links = new Dictionary<uint, SteamLink>
+            {
+                [1] = new SteamLink(default, 76561198000000101, 1024),
+                [2] = new SteamLink(default, 76561198000000102, 1024),
+            };
+            var reader = new SteamMessageReader();
+
+            Assert.DoesNotThrow(() => reader.ReadAll(default(HSteamNetPollGroup), links));
+            Assert.That(links.Values.Any(link => link.IsConnected), Is.False);
+        }
+
+        [Test]
+        public void Round_Trip_After_Steam_Shut_Down_Is_Zero()
+        {
+            var link = new SteamLink(default, 76561198000000101, 1024);
+
+            Assert.That(link.RoundTripMs, Is.EqualTo(0));
+        }
+
+        [Test]
+        public void Connector_Connects_Once()
+        {
+            var connector = new SteamConnector();
+            connector.Connect(76561198000000101);
+
+            Assert.Throws<InvalidOperationException>(() => connector.Connect(76561198000000101));
+        }
+
+        [Test]
+        public void Closed_Connector_Does_Not_Connect()
+        {
+            var connector = new SteamConnector();
+            connector.Close();
+
+            Assert.Throws<InvalidOperationException>(() => connector.Connect(76561198000000101));
+        }
+
+        // Steam keeps to a rate only when both its ends are the same.
+        [Test]
+        public void Send_Rate_Goes_To_Both_Ends_Of_Steams()
+        {
+            const int Rate = 500 * 1024;
+
+            Assert.That(RatesOf(SteamLink.Options(new NetLimits(), Rate)), Is.EqualTo(new[] { Rate, Rate }));
+            Assert.That(RatesOf(SteamLink.Options(new NetLimits())), Is.All.EqualTo(new SteamListener().SendRateBytes));
+        }
+
+        private static int[] RatesOf(SteamNetworkingConfigValue_t[] options)
+        {
+            return options
+                .Where(option => option.m_eValue is ESteamNetworkingConfigValue.k_ESteamNetworkingConfig_SendRateMin
+                    or ESteamNetworkingConfigValue.k_ESteamNetworkingConfig_SendRateMax)
+                .Select(option => option.m_val.m_int32)
+                .ToArray();
+        }
+
         private sealed class FakeLink : SteamLink
         {
             public EResult answer = EResult.k_EResultOK;
             public long now;
             public int sent;
+            public int? sentWhenFlushed;
             public bool? lingered;
 
             public FakeLink(int maxWorldBytes = PartAssembly.MaxBytes)
@@ -153,6 +255,11 @@ namespace Artmann.Net.Steam.Tests
             {
                 sent++;
                 return answer;
+            }
+
+            protected override void FlushInSteam()
+            {
+                sentWhenFlushed = sent;
             }
 
             protected override void CloseInSteam(int code, bool linger)

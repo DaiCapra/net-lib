@@ -43,6 +43,9 @@ namespace Artmann.Net
             closeIn = limits.helloDeadlineSeconds;
         }
 
+        // What the limits and the bans go by.
+        public string AddressKey => NetAddress.KeyOf(link.Address);
+
         public bool IsJoined => player != null && link.IsConnected;
 
         public bool IsUploading => snapshotReceived < snapshotBytes;

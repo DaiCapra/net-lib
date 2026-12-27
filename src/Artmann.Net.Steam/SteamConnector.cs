@@ -5,7 +5,8 @@ namespace Artmann.Net.Steam
 {
     // A client's Steam link to a host, found by the host's Steam ID. The client session drives
     // it through TryReceive, which reads Steam once per frame. Messages sent before the
-    // connection is up wait and go out once it is.
+    // connection is up wait and go out once it is. It connects once: the next connection takes a new
+    // connector.
     public class SteamConnector : ITransport, INetStats
     {
         private readonly SteamMessageReader _reader = new();
@@ -13,6 +14,7 @@ namespace Artmann.Net.Steam
         private readonly NetLimits _limits;
         private HSteamNetConnection _connection;
         private SteamLink? _link;
+        private bool _isUsed;
         private bool _connected;
 
         // Steam was read this frame. The session reads until nothing is left, so the last, empty
@@ -28,6 +30,10 @@ namespace Artmann.Net.Steam
         public bool IsConnected => _link is { IsConnected: true };
         public NetDisconnectReason RemoteCloseReason { get; private set; }
 
+        // How fast the link sends at most, in bytes a second. Set it before Connect, always over zero. Steam doesn't
+        // measure the line: on a slow one set this a little under the uplink.
+        public int SendRateBytes { get; set; } = SteamLink.DefaultSendRateBytes;
+
         public string Address => _link?.Address ?? "";
 
         public long BytesSent => _link?.BytesSent ?? 0;
@@ -39,11 +45,17 @@ namespace Artmann.Net.Steam
         // False when Steam would not start the connection, or is not running; the link then stays closed.
         public bool Connect(ulong hostSteamId)
         {
+            if (_isUsed)
+            {
+                throw new InvalidOperationException("This connector was used or closed already. Make a new one for each connection.");
+            }
+
+            _isUsed = true;
             try
             {
                 var identity = new SteamNetworkingIdentity();
                 identity.SetSteamID64(hostSteamId);
-                var options = SteamLink.Options(_limits);
+                var options = SteamLink.Options(_limits, SendRateBytes);
                 _connection = SteamNetworkingSockets.ConnectP2P(ref identity, SteamListener.VirtualPort, options.Length, options);
             }
             catch (Exception exception) when (SteamLink.IsNoSteam(exception))
@@ -77,6 +89,15 @@ namespace Artmann.Net.Steam
             }
         }
 
+        // What still waits for the connection goes out when it is up.
+        public void Flush()
+        {
+            if (_connected)
+            {
+                _link?.Flush();
+            }
+        }
+
         public bool TryReceive([NotNullWhen(true)] out byte[]? message)
         {
             if (_link == null)
@@ -96,6 +117,7 @@ namespace Artmann.Net.Steam
 
         public void Close(NetDisconnectReason reason = NetDisconnectReason.Unknown)
         {
+            _isUsed = true;
             _link?.Close(reason);
         }
 
@@ -104,12 +126,12 @@ namespace Artmann.Net.Steam
         {
             _reader.ReadAll(_connection, link);
             ReadState(link);
-            link.Flush();
+            link.HandOver();
         }
 
         private void ReadState(SteamLink link)
         {
-            if (!SteamNetworkingSockets.GetConnectionInfo(_connection, out var info))
+            if (!TryGetInfo(out var info))
             {
                 End(link);
                 return;
@@ -131,6 +153,20 @@ namespace Artmann.Net.Steam
             }
         }
 
+        // False also when Steam has shut down, and its connections with it.
+        private bool TryGetInfo(out SteamNetConnectionInfo_t info)
+        {
+            try
+            {
+                return SteamNetworkingSockets.GetConnectionInfo(_connection, out info);
+            }
+            catch (Exception exception) when (SteamLink.IsNoSteam(exception))
+            {
+                info = default;
+                return false;
+            }
+        }
+
         private void OnConnected(SteamLink link)
         {
             _connected = true;
@@ -148,7 +184,7 @@ namespace Artmann.Net.Steam
         {
             _reader.ReadAll(_connection, link);
             link.MarkDisconnected();
-            SteamNetworkingSockets.CloseConnection(_connection, 0, null, false);
+            SteamLink.CloseConnection(_connection, 0, null, false);
         }
     }
 }

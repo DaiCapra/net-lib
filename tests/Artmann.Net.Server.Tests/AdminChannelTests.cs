@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.IO.Pipes;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Artmann.Net.Server.Tests
 {
@@ -129,6 +130,22 @@ namespace Artmann.Net.Server.Tests
             Assert.That(logger.lines, Has.Some.StartsWith("Error"));
         }
 
+        // It may be a list the next frame changes.
+        [Test]
+        public void Data_Is_Read_On_The_Main_Thread()
+        {
+            var data = new ThreadData();
+            server.Dispose();
+            game = new DataServer { data = data };
+            server = new DedicatedServer(game, setup, loop, logger);
+            server.Channel.Open(Id, folder);
+
+            SendWhileRunning(new AdminRequest { command = "mode", argument = "Up" }, out var result);
+
+            Assert.That(result.ok, Is.True, result.message);
+            Assert.That(data.readOn, Is.EqualTo(new[] { Environment.CurrentManagedThreadId }));
+        }
+
         // As when the server is killed.
         [Test]
         public void Connection_That_Ends_Without_An_Answer_Is_Told()
@@ -239,6 +256,69 @@ namespace Artmann.Net.Server.Tests
             Assert.That(send.Result.answer.message, Does.Contain("stopped before it could answer"));
         }
 
+        [Test]
+        public void Stop_Waiting_When_The_Server_Stops_Is_Answered_With_How_It_Ended()
+        {
+            server.Channel.Open(Id, folder);
+            var send = Send(new AdminRequest { command = "stop" });
+            Thread.Sleep(WaitMs);
+            Assert.That(send.IsCompleted, Is.False, "setup: the request waits for a frame");
+
+            server.Channel.Close(AdminResult.Done("Saved and stopped."));
+
+            Assert.That(send.Wait(5000), Is.True, "the CLI was left waiting");
+            Assert.That(send.Result.exitCode, Is.EqualTo(AdminClient.Done));
+            Assert.That(send.Result.answer.message, Is.EqualTo("Saved and stopped."));
+        }
+
+        // The one instance the name can have is taken, and busy: this server can't make its pipe until that one is gone.
+        [Test]
+        [Platform("Win")]
+        public void Pipe_That_Cannot_Be_Made_Is_Told_Once_And_Tried_Again()
+        {
+            var name = AdminAddress.For(Id, folder);
+            using var taken = new NamedPipeServerStream(name, PipeDirection.InOut, 1);
+            using var client = new NamedPipeClientStream(".", name, PipeDirection.InOut);
+            client.Connect(2000);
+
+            OpenWhileBlocked(folder, () =>
+            {
+                client.Dispose();
+                taken.Dispose();
+            });
+        }
+
+        // No folder to put the socket in, as one that can't hold a socket.
+        [Test]
+        [Platform(Exclude = "Win")]
+        public void Socket_That_Cannot_Be_Made_Is_Told_Once_And_Tried_Again()
+        {
+            var missing = Path.Combine(folder, "missing");
+
+            OpenWhileBlocked(missing, () => Directory.CreateDirectory(missing));
+        }
+
+        // As the socket of another user's server.
+        [Test]
+        [Platform(Exclude = "Win")]
+        public void Server_That_Turns_This_User_Away_Is_Running()
+        {
+            if (OperatingSystem.IsWindows() || Environment.IsPrivilegedProcess)
+            {
+                Assert.Ignore("Nothing turns root away.");
+                return;
+            }
+
+            server.Channel.Open(Id, folder);
+            var socket = AdminAddress.For(Id, folder);
+            Assert.That(() => File.Exists(socket), Is.True.After(5000, 20));
+            File.SetUnixFileMode(socket, UnixFileMode.None);
+
+            Assert.That(AdminClient.IsRunning(Id, folder), Is.True);
+            Assert.That(AdminClient.Send(Id, folder, new AdminRequest { command = "status" }, out var result), Is.EqualTo(AdminClient.Refused));
+            Assert.That(result.message, Does.Contain("another user"));
+        }
+
         // Its end may need a frame that never comes.
         [Test]
         public void Command_Still_Going_When_The_Server_Stops_Is_Answered_At_Once()
@@ -326,6 +406,68 @@ namespace Artmann.Net.Server.Tests
             {
                 return AdminResult.Done($"Did {command}.", data);
             }
+        }
+
+        // Notes which threads read it.
+        private class ThreadData
+        {
+            [JsonIgnore] public readonly List<int> readOn = new();
+
+            public int value
+            {
+                get
+                {
+                    readOn.Add(Environment.CurrentManagedThreadId);
+                    return 1;
+                }
+            }
+        }
+
+        private class LockedLogger : ILogger
+        {
+            private readonly List<string> _lines = new();
+
+            public List<string> Lines
+            {
+                get
+                {
+                    lock (_lines)
+                    {
+                        return _lines.ToList();
+                    }
+                }
+            }
+
+            public void Log(LogLevel level, string message)
+            {
+                lock (_lines)
+                {
+                    _lines.Add($"{level} {message}");
+                }
+            }
+        }
+
+        // Opens a channel that can't listen until unblock is called.
+        private void OpenWhileBlocked(string dataFolder, Action unblock)
+        {
+            var log = new LockedLogger();
+            using var channel = new AdminChannel(server.Admin, loop.MainThread, log);
+            channel.Open(Id, dataFolder);
+
+            // Long enough for several tries.
+            Thread.Sleep(2500);
+            Assert.That(log.Lines, Has.Count.EqualTo(2));
+            Assert.That(log.Lines[0], Does.StartWith("Warn The admin channel could not accept: "));
+            Assert.That(log.Lines[1], Does.StartWith("Warn Commands from the command line can't reach this server"));
+
+            unblock();
+            Assert.That(() => log.Lines.Count, Is.EqualTo(3).After(20000, 50));
+            Assert.That(log.Lines[2], Is.EqualTo("Info Commands from the command line can reach this server again."));
+
+            var send = Task.Run(() => AdminClient.Send(Id, dataFolder, new AdminRequest { command = "status" }, out _));
+            Frames(() => send.IsCompleted);
+            Assert.That(send.Result, Is.EqualTo(AdminClient.Done));
+            channel.Close(AdminResult.Refused("The test ended."));
         }
 
         private Task<(int exitCode, AdminResult answer)> Send(AdminRequest request)

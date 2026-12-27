@@ -23,6 +23,9 @@ namespace Artmann.Net.Replication
         // The scan under way compares every row. Still set after one that threw, so the next does it over.
         private bool _isScanOfAll;
 
+        // Goes up with every scan. The version doesn't: the scan after one that threw has the same again.
+        private ulong _scans;
+
         private readonly List<ulong> _touched = new();
         private readonly HashSet<ulong> _touchedIds = new();
 
@@ -71,6 +74,7 @@ namespace Artmann.Net.Replication
         void ITable.Scan(ulong version, bool all, List<ulong> removed)
         {
             LastScanRows = 0;
+            _scans++;
             _writer.StartScan();
             _isScanOfAll |= ComparesAll || all;
 
@@ -106,20 +110,33 @@ namespace Artmann.Net.Replication
         private void CompareTouched(ulong version, List<ulong> removed)
         {
             var kept = 0;
-            for (var i = 0; i < _touched.Count; i++)
+            var i = 0;
+            try
             {
-                var id = _touched[i];
-                if (_stamps.TryGetValue(id, out var row) && row.scanned == version)
+                for (; i < _touched.Count; i++)
                 {
-                    _touched[kept++] = id;
-                    continue;
+                    var id = _touched[i];
+                    if (_stamps.TryGetValue(id, out var row) && row.scanned == _scans)
+                    {
+                        _touched[kept++] = id;
+                        continue;
+                    }
+
+                    _touchedIds.Remove(id);
+                    CompareOrRemove(id, version, removed);
+                }
+            }
+            finally
+            {
+                // The row that threw is still touched, and so are those after it. The ones before are done:
+                // left in, they would pile up while every scan throws.
+                if (i < _touched.Count)
+                {
+                    _touchedIds.Add(_touched[i]);
                 }
 
-                _touchedIds.Remove(id);
-                CompareOrRemove(id, version, removed);
+                _touched.RemoveRange(kept, i - kept);
             }
-
-            _touched.RemoveRange(kept, _touched.Count - kept);
         }
 
         private void CompareSlice(ulong version, List<ulong> removed)
@@ -198,7 +215,7 @@ namespace Artmann.Net.Replication
             _writer.StartCompare(row, version);
             _rows.Write(id, _writer);
             var isChanged = _writer.EndCompare();
-            row.scanned = version;
+            row.scanned = _scans;
             if (isNew || isChanged)
             {
                 row.version = version;

@@ -45,7 +45,9 @@ namespace Artmann.Net
             }
 
             Limit = limit;
-            _maxMessageBytes = maxMessageBytes;
+
+            // int.MaxValue stands for no limit, and is a little longer than an array can be.
+            _maxMessageBytes = Math.Min(maxMessageBytes, Array.MaxLength);
         }
 
         // The longest frame; WriteFrame needs a buffer this long.
@@ -53,13 +55,13 @@ namespace Artmann.Net
 
         public int FrameCount(int messageLength)
         {
-            if (messageLength + WholeHeader <= Limit)
+            if (messageLength <= Limit - WholeHeader)
             {
                 return 1;
             }
 
             var partBytes = Limit - PartHeader;
-            var count = (messageLength + partBytes - 1) / partBytes;
+            var count = (int)(((long)messageLength + partBytes - 1) / partBytes);
             if (count > ushort.MaxValue)
             {
                 throw new InvalidOperationException($"A message of {messageLength} bytes is too large to split.");
@@ -148,7 +150,7 @@ namespace Artmann.Net
             var isFirst = _parts == 0;
             var isExpected = index == _parts && index < count && count >= 2 && (isFirst || count == _count);
             var partLength = length - PartHeader;
-            if (!isExpected || _received + partLength > _maxMessageBytes)
+            if (!isExpected || (long)_received + partLength > _maxMessageBytes)
             {
                 return Fail();
             }
@@ -174,8 +176,8 @@ namespace Artmann.Net
             var needed = _received + partLength;
             if (needed > _assembly.Length)
             {
-                var grown = Math.Min(_maxMessageBytes, Math.Max(needed, _assembly.Length * 2));
-                Array.Resize(ref _assembly, grown);
+                var grown = Math.Min(_maxMessageBytes, Math.Max(needed, _assembly.Length * 2L));
+                Array.Resize(ref _assembly, (int)grown);
             }
 
             Buffer.BlockCopy(frame, start, _assembly, _received, partLength);

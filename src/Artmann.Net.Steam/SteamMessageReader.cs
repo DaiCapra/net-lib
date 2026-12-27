@@ -10,19 +10,28 @@ namespace Artmann.Net.Steam
     {
         private const int BatchSize = 64;
 
+        // Instead of a count, when Steam isn't running.
+        private const int NoSteam = -1;
+
         private readonly IntPtr[] _batch = new IntPtr[BatchSize];
         private readonly byte[] _frame = new byte[MessageSplitter.DefaultLimit];
         private readonly int _dataOffset = OffsetOf(nameof(SteamNetworkingMessage_t.m_pData));
         private readonly int _sizeOffset = OffsetOf(nameof(SteamNetworkingMessage_t.m_cbSize));
         private readonly int _connectionOffset = OffsetOf(nameof(SteamNetworkingMessage_t.m_conn));
 
-        // Everything waiting on one connection (a client's link to its host).
+        // Everything waiting on one connection (a client's link to its host). Steam may have shut down, and the
+        // connections with it: the links are disconnected then, here and below.
         public void ReadAll(HSteamNetConnection connection, SteamLink link)
         {
             int count;
             do
             {
-                count = SteamNetworkingSockets.ReceiveMessagesOnConnection(connection, _batch, BatchSize);
+                count = Receive(connection);
+                if (count == NoSteam)
+                {
+                    link.MarkDisconnected();
+                }
+
                 for (var i = 0; i < count; i++)
                 {
                     Deliver(_batch[i], link);
@@ -37,7 +46,15 @@ namespace Artmann.Net.Steam
             int count;
             do
             {
-                count = SteamNetworkingSockets.ReceiveMessagesOnPollGroup(pollGroup, _batch, BatchSize);
+                count = Receive(pollGroup);
+                if (count == NoSteam)
+                {
+                    foreach (var lost in links.Values)
+                    {
+                        lost.MarkDisconnected();
+                    }
+                }
+
                 for (var i = 0; i < count; i++)
                 {
                     var connection = (uint)Marshal.ReadInt32(_batch[i], _connectionOffset);
@@ -46,6 +63,31 @@ namespace Artmann.Net.Steam
                 }
             }
             while (count == BatchSize);
+        }
+
+        // Only Steam's call is guarded: an error from the link is not Steam's.
+        private int Receive(HSteamNetConnection connection)
+        {
+            try
+            {
+                return Math.Max(0, SteamNetworkingSockets.ReceiveMessagesOnConnection(connection, _batch, BatchSize));
+            }
+            catch (Exception exception) when (SteamLink.IsNoSteam(exception))
+            {
+                return NoSteam;
+            }
+        }
+
+        private int Receive(HSteamNetPollGroup pollGroup)
+        {
+            try
+            {
+                return Math.Max(0, SteamNetworkingSockets.ReceiveMessagesOnPollGroup(pollGroup, _batch, BatchSize));
+            }
+            catch (Exception exception) when (SteamLink.IsNoSteam(exception))
+            {
+                return NoSteam;
+            }
         }
 
         // Always gives the message back to Steam.

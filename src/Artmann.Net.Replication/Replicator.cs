@@ -160,7 +160,8 @@ namespace Artmann.Net.Replication
 
         // Host: the reader gets what changes from now on. Call it in the frame its snapshot is written,
         // and put the version in there. Scans everything: a change not scanned yet is in the snapshot,
-        // and if it was undone before the next scan, the reader would never hear of it.
+        // and if it was undone before the next scan, the reader would never hear of it. Every reader that
+        // joined must Leave.
         public ulong Join(int readerId)
         {
             Leave(readerId);
@@ -175,6 +176,8 @@ namespace Artmann.Net.Replication
             return _scanned;
         }
 
+        // Host: call it when the reader's player is gone (the session's PlayerLeft). For a reader that never
+        // leaves, every later removal, change and message is kept, and the scans go on. An unknown id is fine.
         public void Leave(int readerId)
         {
             if (!_readers.Remove(readerId, out var reader))
@@ -353,9 +356,14 @@ namespace Artmann.Net.Replication
             var sections = reader.ReadVarint();
             var messages = reader.ReadVarint();
             var parts = new List<UpdatePart>();
-            for (var left = sections + messages; left > 0 && !reader.Failed; left--)
+            for (; sections > 0 && !reader.Failed; sections--)
             {
-                parts.Add(new UpdatePart(reader.ReadName(names), reader.ReadBlock().Length, IsMessage: (ulong)parts.Count >= sections));
+                parts.Add(new UpdatePart(reader.ReadName(names), reader.ReadBlock().Length, IsMessage: false));
+            }
+
+            for (; messages > 0 && !reader.Failed; messages--)
+            {
+                parts.Add(new UpdatePart(reader.ReadName(names), reader.ReadBlock().Length, IsMessage: true));
             }
 
             return reader.Failed || !reader.IsAtEnd ? null : parts;

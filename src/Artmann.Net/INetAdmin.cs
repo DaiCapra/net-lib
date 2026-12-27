@@ -11,7 +11,8 @@ namespace Artmann.Net
 
         // The game of a player who was promoted (HostSession.GrantAdmin) made a key pair, and this is the public key:
         // add it to Keys, and keep it for later sessions. It takes the place of the one the player had, which
-        // HostSession.AdminKeyOf still gives here. False when it could not be kept: the player keeps the old one.
+        // HostSession.AdminKeyOf still gives here. False when it could not be kept: the player keeps the old one. The
+        // player's game hears which, and gets the private key only after a true.
         bool KeyGiven(int playerId, byte[] publicKey);
     }
 

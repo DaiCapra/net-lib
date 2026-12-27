@@ -75,7 +75,7 @@ namespace Artmann.Net
             }
 
             var isInOrder = Bytes != null && !IsComplete && part.index == _parts;
-            return isInOrder && Received + part.bytes.Length <= Total;
+            return isInOrder && (long)Received + part.bytes.Length <= Total;
         }
     }
 }

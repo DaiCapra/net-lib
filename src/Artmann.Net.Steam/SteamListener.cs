@@ -27,12 +27,18 @@ namespace Artmann.Net.Steam
             _limits = limits ?? new NetLimits();
         }
 
+        // How fast each link sends at most, in bytes a second. Set it before Start, always over zero. Steam doesn't
+        // measure the line. On a slow one set this a little under the uplink, or a world download offers more than the
+        // line carries, and the players already in the game suffer. It is for each player: with several joining at
+        // once, a part of the uplink.
+        public int SendRateBytes { get; set; } = SteamLink.DefaultSendRateBytes;
+
         // False when Steam would not open the listen socket, or is not running.
         public bool Start()
         {
             try
             {
-                var options = SteamLink.Options(_limits);
+                var options = SteamLink.Options(_limits, SendRateBytes);
                 _socket = SteamNetworkingSockets.CreateListenSocketP2P(VirtualPort, options.Length, options);
                 _pollGroup = SteamNetworkingSockets.CreatePollGroup();
             }
@@ -61,13 +67,21 @@ namespace Artmann.Net.Steam
 
             foreach (var (connection, link) in _links)
             {
-                link.Flush();
+                link.HandOver();
 
                 // Closed by the host (kick, ban, a bad frame) or lost.
                 if (!link.IsConnected)
                 {
                     _links.Remove(connection);
                 }
+            }
+        }
+
+        public void Flush()
+        {
+            foreach (var link in _links.Values)
+            {
+                link.Flush();
             }
         }
 

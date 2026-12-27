@@ -123,10 +123,10 @@ namespace Artmann.Net.Tests
             Assert.That(answers, Is.EqualTo(new[] { "password False", "password False" }));
         }
 
-        // The host's own message comes first, and is not the login's answer.
-        [TestCase(true, "none True")]
-        [TestCase(false, "none False")]
-        public void Promotion_Or_Demotion_During_A_Login_Leaves_The_Login_Its_Answer(bool promotes, string first)
+        // The host's own message comes first, and is not the login's answer. Nor is the promotion's key, which comes last.
+        [TestCase(true, "none True", "password True", "stored True")]
+        [TestCase(false, "none False", "password True")]
+        public void Promotion_Or_Demotion_During_A_Login_Leaves_The_Login_Its_Answer(bool promotes, params string[] expected)
         {
             var client = Join();
             var answers = Answers(client);
@@ -144,7 +144,7 @@ namespace Artmann.Net.Tests
 
             Frames(5);
 
-            Assert.That(answers, Is.EqualTo(new[] { first, "password True" }));
+            Assert.That(answers, Is.EqualTo(expected));
         }
 
         [Test]
@@ -257,7 +257,7 @@ namespace Artmann.Net.Tests
             var answers = new List<string>();
             client.session.AdminChanged += state =>
             {
-                var login = state.isKeyLogin ? "key" : state.isPasswordLogin ? "password" : "none";
+                var login = state.isKeyLogin ? "key" : state.isPasswordLogin ? "password" : state.key != null ? "stored" : "none";
                 answers.Add($"{login} {state.isAdmin}");
             };
             return answers;

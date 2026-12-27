@@ -18,20 +18,21 @@ namespace Artmann.Net
         Disconnected,
     }
 
-    // Client: an admin login was answered, or admin ended.
+    // Client: an admin login was answered, admin was given or ended, or the server stored a new key.
     public struct NetAdminState
     {
         public bool isAdmin;
 
-        // The server promoted this player: the private key made here for it, to keep and log in with next time
-        // (LoginAdminKey), in place of an older one. A secret that never leaves the player's machine: the server has
-        // the public key.
+        // The server promoted this player, and has now stored the public key made here for it: the private key, to
+        // keep and log in with next time (LoginAdminKey), in place of an older one. A secret that never leaves the
+        // player's machine. Null in every other change, also in the promotion itself, which comes a moment before:
+        // an older key stays good until this one is here.
         public byte[] key;
 
         // The answer to LoginAdminKey.
         public bool isKeyLogin;
 
-        // The answer to LoginAdmin (a typed password). Neither: the server promoted or demoted.
+        // The answer to LoginAdmin (a typed password). Neither: the server promoted or demoted, or stored the key.
         public bool isPasswordLogin;
     }
 
@@ -52,7 +53,7 @@ namespace Artmann.Net
         private readonly INetClientGame _game;
         private readonly ILogger _logger;
         private readonly INetCodec _codec;
-        private readonly NetFrames _frames = new();
+        private readonly NetFrames _frames;
         private readonly List<NetPlayer> _players = new();
 
         // When each command still waiting for its reply was sent (Stopwatch ticks), by request.
@@ -87,6 +88,11 @@ namespace Artmann.Net
         private bool _isAdminChallengeAsked;
         private AdminLogin _sentLogin;
 
+        // The private key made for the promotion of this number, until the host says whether it stored the public one.
+        // Null when none waits.
+        private byte[] _pendingKey;
+        private int _pendingKeyAsk;
+
         // logger: null logs nothing. limits: null keeps the defaults. codec: for what is sent as one of the game's
         // types, the same as the host's; null is NetCodec.
         public ClientSession(INetClientGame game, ILogger logger = null, NetLimits limits = null, INetCodec codec = null)
@@ -95,6 +101,7 @@ namespace Artmann.Net
             _logger = logger;
             _codec = codec ?? NetCodec.Default;
             _limits = limits ?? new NetLimits();
+            _frames = new NetFrames(_limits.maxHostMessageBytes);
             _joinParts = new PartAssembly(_limits.maxSnapshotBytes);
         }
 
@@ -111,6 +118,9 @@ namespace Artmann.Net
         // The host stopped sending (a hitch or a dropped link), and is sending again.
         public event Action HostSilent;
         public event Action HostBack;
+
+        // A promotion comes in two: admin now, then the key to keep, once the server has stored its half. The second
+        // doesn't come when the server could not.
         public event Action<NetAdminState> AdminChanged;
 
         // The host answered an admin command: whether it worked, and what it said.
@@ -144,7 +154,8 @@ namespace Artmann.Net
         public float LastRoundTripMs { get; private set; }
         public bool IsHostSilent { get; private set; }
 
-        // The host lets players log in as admin; this player has.
+        // The host lets players log in as admin: it takes an admin password, or has the keys of promoted players
+        // (PasswordGate.HasAdminLogin). IsAdmin: this player is one.
         public bool HostHasAdmin { get; private set; }
         public bool IsAdmin { get; private set; }
 
@@ -255,7 +266,7 @@ namespace Artmann.Net
             // A frame can end the session: that clears _held.
             for (var i = 0; i < _held.Count; i++)
             {
-                Handle(_held[i]);
+                Handle(_held[i], isHeld: true);
             }
 
             if (_link != link)
@@ -399,41 +410,26 @@ namespace Artmann.Net
             Send(NetMessageKind.Command, new CommandMessage { request = request, bytes = bytes, type = TypeName<T>.value });
         }
 
-        // Ready: the rest is held until the world is loaded, but still read, so a lost host shows.
         private void ReadFrames()
         {
             var link = _link;
             while (_link == link && link.TryReceive(out var frame))
             {
-                HeardFromHost();
-                if (_link == link && _frames.KindOf(frame) == NetMessageKind.Update)
-                {
-                    UpdateReceived?.Invoke(frame.Length - 1);
-                }
-
-                if (_link != link)
-                {
-                    return;
-                }
-
-                if (State == NetClientState.Ready)
-                {
-                    _held.Add(frame);
-                }
-                else
-                {
-                    Handle(frame);
-                }
+                Handle(frame, isHeld: false);
             }
         }
 
-        // Whatever the host sends, a bad frame ends the session instead of throwing out of Update.
-        private void Handle(byte[] frame)
+        // Whatever the host sends, a bad frame ends the session instead of throwing out of Update. So does a game
+        // that throws on one: the frame is off the link, and would be missing.
+        private void Handle(byte[] frame, bool isHeld)
         {
             var link = _link;
             try
             {
-                HandleFrame(frame);
+                if (isHeld || TakeIn(frame))
+                {
+                    HandleFrame(frame);
+                }
             }
             catch (Exception e)
             {
@@ -443,6 +439,31 @@ namespace Artmann.Net
                     End(NetClientState.Disconnected);
                 }
             }
+        }
+
+        // A frame just off the link. False when there is nothing more to do with it now: the game left, or it is held.
+        // Ready: the rest is held until the world is loaded, but still read, so a lost host shows.
+        private bool TakeIn(byte[] frame)
+        {
+            var link = _link;
+            HeardFromHost();
+            if (_link == link && _frames.KindOf(frame) == NetMessageKind.Update)
+            {
+                UpdateReceived?.Invoke(frame.Length - 1);
+            }
+
+            if (_link != link)
+            {
+                return false;
+            }
+
+            if (State == NetClientState.Ready)
+            {
+                _held.Add(frame);
+                return false;
+            }
+
+            return true;
         }
 
         private void HandleFrame(byte[] frame)
@@ -493,6 +514,9 @@ namespace Artmann.Net
                 case NetMessageKind.AdminState:
                     OnAdminState(_frames.Decode<AdminStateMessage>(frame));
                     break;
+                case NetMessageKind.AdminKeyAnswer:
+                    OnAdminKeyAnswer(_frames.Decode<AdminKeyAnswerMessage>(frame));
+                    break;
                 case NetMessageKind.AdminReply:
                     var reply = _frames.Decode<AdminReplyMessage>(frame);
                     AdminReplied?.Invoke(reply.ok, reply.message);
@@ -515,9 +539,16 @@ namespace Artmann.Net
                 return;
             }
 
+            var link = _link;
+            var fingerprint = _game.Fingerprint();
+            if (_link != link)
+            {
+                return;
+            }
+
             var key = _passwordProof.KeyOf(_password, challenge.salt);
             _hello.proof = _passwordProof.JoinProofOf(key, challenge.nonce, _link.ChannelBinding);
-            _hello.fingerprint = _game.Fingerprint();
+            _hello.fingerprint = fingerprint;
             Send(NetMessageKind.Hello, _hello);
             _hello = null;
             _password = null;
@@ -568,7 +599,8 @@ namespace Artmann.Net
             if (state.isAdmin && state.keyAsk != 0)
             {
                 var (privateKey, publicKey) = _passwordProof.NewAdminKeys();
-                change.key = privateKey;
+                _pendingKey = privateKey;
+                _pendingKeyAsk = state.keyAsk;
                 Send(NetMessageKind.AdminKey, new AdminKeyMessage { ask = state.keyAsk, publicKey = publicKey });
             }
 
@@ -583,8 +615,33 @@ namespace Artmann.Net
             AdminChanged?.Invoke(change);
         }
 
+        // The game gets the key only now: one that the server didn't store must not take the place of one that works.
+        private void OnAdminKeyAnswer(AdminKeyAnswerMessage answer)
+        {
+            // Of an earlier promotion, or of none.
+            if (_pendingKey == null || answer.ask != _pendingKeyAsk)
+            {
+                return;
+            }
+
+            var key = _pendingKey;
+            _pendingKey = null;
+            if (answer.isStored)
+            {
+                AdminChanged?.Invoke(new NetAdminState { isAdmin = IsAdmin, key = key });
+            }
+        }
+
+        // Once per link, in answer to the hello.
         private void OnWelcome(WelcomeMessage welcome)
         {
+            if (State != NetClientState.Connecting)
+            {
+                Log(LogLevel.Error, "Host sent a second welcome");
+                End(NetClientState.Disconnected);
+                return;
+            }
+
             PlayerId = welcome.playerId;
             HostHasAdmin = welcome.hasAdmin;
             var link = _link;
@@ -597,9 +654,16 @@ namespace Artmann.Net
             State = welcome.inLobby ? NetClientState.Lobby : NetClientState.Downloading;
         }
 
-        // The first part ends the lobby: the host started the game.
+        // The first part ends the lobby: the host started the game. One world per link, after the welcome.
         private void OnSnapshotPart(SnapshotPartMessage part)
         {
+            if (State != NetClientState.Lobby && State != NetClientState.Downloading)
+            {
+                Log(LogLevel.Error, $"Host sent a snapshot part while {State}");
+                End(NetClientState.Disconnected);
+                return;
+            }
+
             IsSnapshotQueued = false;
             if (State == NetClientState.Lobby)
             {
@@ -700,6 +764,13 @@ namespace Artmann.Net
                 return;
             }
 
+            if (players.Contains(null))
+            {
+                Log(LogLevel.Error, "Host sent an invalid player list");
+                End(NetClientState.Disconnected);
+                return;
+            }
+
             _players.Clear();
             _players.AddRange(players);
             PlayersChanged?.Invoke();
@@ -746,6 +817,10 @@ namespace Artmann.Net
             _adminLoginKey = null;
             _isAdminChallengeAsked = false;
             _sentLogin = AdminLogin.None;
+
+            // A link that drops after the host stored the key, and before its answer came, loses the key: the player
+            // has to be promoted again.
+            _pendingKey = null;
             HostHasAdmin = false;
             IsAdmin = false;
             Lobby = null;

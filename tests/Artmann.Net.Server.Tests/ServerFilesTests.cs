@@ -62,11 +62,62 @@ namespace Artmann.Net.Server.Tests
         [TestCase("{\"addresses\": [null]}")]
         [TestCase("{\"addresses\": [\" \"]}")]
         [TestCase("{\"address\": [\"1.2.3.4\"]}")]
+        [TestCase("{\"addresses\": [\"1.2.3.0/24\"]}")]
+        [TestCase("{\"addresses\": [\"1.2.3.4/64\"]}")]
+        [TestCase("{\"addresses\": [\"2001:db8::/48\"]}")]
+        [TestCase("{\"addresses\": [\"player/64\"]}")]
+        [TestCase("{\"addresses\": [\"1.2.3.4 5.6.7.8\"]}")]
         public void Wrong_Ban_File_Stops_The_Start(string text)
         {
             Write(BanFile.FileName, text);
 
             Assert.That(() => BanFile.Load(folder), Throws.InstanceOf<ServerConfigException>().With.Message.Contains(BanFile.FileName));
+        }
+
+        // As an owner writes them by hand.
+        [TestCase("1.2.3.4 ", "1.2.3.4")]
+        [TestCase("::ffff:1.2.3.4", "1.2.3.4")]
+        [TestCase("2001:DB8::1", "2001:db8::1")]
+        [TestCase("2001:0db8:0000:0000:0000:0000:0000:0001", "2001:db8::1")]
+        [TestCase("2001:db8::/64", "2001:db8::1")]
+        [TestCase("76561198000000000", "76561198000000000")]
+        public void Hand_Written_Ban_Counts(string written, string address)
+        {
+            Write(BanFile.FileName, $"{{\"addresses\": [\"{written}\", \"{address}\"]}}");
+
+            var bans = BanFile.Load(folder);
+
+            Assert.That(bans.IsBanned(address), Is.True);
+            Assert.That(bans.Addresses, Has.Count.EqualTo(1));
+        }
+
+        // A player can take any address of theirs.
+        [TestCase("2001:db8:1:2::9")]
+        [TestCase("2001:db8:1:2::/64")]
+        public void Ban_Of_An_IPv6_Player_Covers_Their_Network(string unban)
+        {
+            BanFile.Load(folder).Ban("2001:db8:1:2:3:4:5:6");
+
+            var bans = BanFile.Load(folder);
+            Assert.That(bans.Addresses, Is.EqualTo(new[] { "2001:db8:1:2::/64" }));
+            Assert.That(bans.IsBanned("2001:db8:1:2::7"), Is.True);
+            Assert.That(bans.IsBanned("2001:db8:1:2::/64"), Is.True);
+            Assert.That(bans.IsBanned("2001:db8:1:3::7"), Is.False);
+
+            Assert.That(bans.Unban(unban), Is.True);
+            Assert.That(BanFile.Load(folder).Addresses, Is.Empty);
+        }
+
+        [Test]
+        public void Ban_Of_A_Link_Local_Player_Covers_Only_Them()
+        {
+            BanFile.Load(folder).Ban("fe80::1%12");
+
+            var bans = BanFile.Load(folder);
+
+            Assert.That(bans.Addresses, Is.EqualTo(new[] { "fe80::1" }));
+            Assert.That(bans.IsBanned("fe80::1%7"), Is.True);
+            Assert.That(bans.IsBanned("fe80::2%12"), Is.False);
         }
 
         // Passwords and admin keys are in them. A mode the owner chose stays.
@@ -100,6 +151,17 @@ namespace Artmann.Net.Server.Tests
 
             Assert.That(BanFile.Load(folder).IsBanned("1.2.3.4"), Is.True);
             Assert.That(Directory.GetFiles(folder), Has.Length.EqualTo(1));
+        }
+
+        // It would hold the secrets of the file.
+        [Test]
+        public void Failed_Write_Leaves_No_Temp_File()
+        {
+            Directory.CreateDirectory(Path.Combine(folder, BanFile.FileName));
+
+            Assert.That(() => BanFile.Load(folder).Ban("1.2.3.4"), Throws.InstanceOf<Exception>());
+
+            Assert.That(Directory.GetFiles(folder), Is.Empty);
         }
 
         [TestCase("")]
@@ -160,6 +222,19 @@ namespace Artmann.Net.Server.Tests
 
             Assert.That(AdminFile.Load(folder).Keys.Single(), Is.EqualTo(Second));
             Assert.That(admins.RemoveKeys(new[] { First }), Is.False);
+        }
+
+        // The decoder skips white space, so the player logs in with it.
+        [Test]
+        public void Hand_Edited_Admin_Key_Can_Be_Removed()
+        {
+            Write(AdminFile.FileName, $"{{ \"admins\": [ {{ \"name\": \"Sam\", \"key\": \"{FirstText} \" }} ] }}");
+            var admins = AdminFile.Load(folder);
+            Assert.That(admins.Keys.Single(), Is.EqualTo(First));
+
+            Assert.That(admins.RemoveKeys(new[] { First }), Is.True);
+
+            Assert.That(AdminFile.Load(folder).Admins, Is.Empty);
         }
 
         [Test]

@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net;
 using System.Text;
 
 namespace Artmann.Net
@@ -15,7 +16,8 @@ namespace Artmann.Net
         // every slot is a client's.
         public bool hasHostPlayer = true;
 
-        // Players who know it run admin commands through admin. Empty, or no admin: no login.
+        // Players who know it run admin commands through admin. Empty turns off the password login only: promoted
+        // players still log in with their keys. Without an admin there is no login at all.
         public string adminPassword = "";
         public INetAdmin admin;
 
@@ -61,6 +63,10 @@ namespace Artmann.Net
         private readonly Dictionary<string, Action<int, byte[]>> _messages = new();
         private readonly List<HostPeer> _peers = new();
         private readonly List<NetPlayer> _players = new();
+
+        // When each address (NetAddress.KeyOf) may get a world again, on _snapshotClock.
+        private readonly Dictionary<string, double> _nextSnapshots = new();
+        private double _snapshotClock;
         private PasswordGate _passwords;
         private INetListener _listener;
         private NetHostSettings _settings;
@@ -160,6 +166,8 @@ namespace Artmann.Net
             _nextPlayerId = 1;
             _sendTimer = 0f;
             _passwords = new PasswordGate(settings);
+            _nextSnapshots.Clear();
+            _snapshotClock = 0;
             RebuildPlayers();
         }
 
@@ -311,7 +319,7 @@ namespace Artmann.Net
             return FindPeer(playerId)?.link.Address;
         }
 
-        // Kicks the player and keeps their address out.
+        // Kicks the player and everyone else at their address, and keeps the address out.
         public void Ban(int playerId)
         {
             var peer = FindPeer(playerId);
@@ -320,8 +328,22 @@ namespace Artmann.Net
                 return;
             }
 
-            _settings.bans?.Ban(peer.link.Address);
-            peer.link.Close(NetDisconnectReason.Banned);
+            var address = peer.AddressKey;
+            try
+            {
+                _settings.bans?.Ban(address);
+            }
+            finally
+            {
+                // Also when the ban could not be kept: they leave now all the same.
+                foreach (var other in _peers)
+                {
+                    if (other.AddressKey == address)
+                    {
+                        other.link.Close(NetDisconnectReason.Banned);
+                    }
+                }
+            }
         }
 
         // Reads the network and hands the game what players sent. Once per frame: it also refills each
@@ -425,8 +447,8 @@ namespace Artmann.Net
             IsInLobby = false;
         }
 
-        // The server promoted this player. Their game makes a key pair to log in with next time, and sends the public
-        // key (INetAdmin.KeyGiven).
+        // The server promoted this player. Their game makes a key pair to log in with next time, sends the public
+        // key (INetAdmin.KeyGiven), and keeps the private one once it hears that the public one was stored.
         public void GrantAdmin(int playerId)
         {
             var peer = FindPeer(playerId);
@@ -463,7 +485,8 @@ namespace Artmann.Net
         private void AddPeer(ITransport link)
         {
             var pending = _peers.Count(peer => peer.player == null);
-            var pendingHere = _peers.Count(peer => peer.player == null && peer.link.Address == link.Address);
+            var address = NetAddress.KeyOf(link.Address);
+            var pendingHere = _peers.Count(peer => peer.player == null && peer.AddressKey == address);
             if (pending >= _limits.maxPendingPeers || pendingHere >= _limits.maxPendingPerAddress)
             {
                 link.Close();
@@ -511,7 +534,8 @@ namespace Artmann.Net
             }
             catch (Exception e)
             {
-                CloseBadPeer(peer, e.Message);
+                // The message can repeat what the client sent.
+                CloseBadPeer(peer, CleanForLog(e.Message));
             }
         }
 
@@ -568,8 +592,9 @@ namespace Artmann.Net
         // keyAsk: 0 asks for no key.
         private void SetAdmin(HostPeer peer, bool isAdmin, bool isLoginAnswer = false, int keyAsk = 0)
         {
+            // Only a real change: any player can send logins that fail, and each change goes to everyone.
+            _playersChanged |= peer.player.isAdmin != isAdmin;
             peer.player.isAdmin = isAdmin;
-            _playersChanged = true;
             Send(peer, _frames.Encode(NetMessageKind.AdminState, new AdminStateMessage { isAdmin = isAdmin, isLoginAnswer = isLoginAnswer, keyAsk = keyAsk }));
         }
 
@@ -586,7 +611,7 @@ namespace Artmann.Net
             var nonce = peer.nonce;
             peer.nonce = null;
 
-            var address = peer.link.Address;
+            var address = peer.AddressKey;
             var binding = peer.link.ChannelBinding;
             var canCheck = _settings.admin != null && nonce != null && login?.proof != null;
             var isRight = false;
@@ -602,7 +627,7 @@ namespace Artmann.Net
                 if (!isRight)
                 {
                     _passwords.StartCooldown(address, isAdmin: true);
-                    Log(LogLevel.Warn, $"Wrong admin password from {address}");
+                    Log(LogLevel.Warn, $"Wrong admin password from {peer.link.Address}");
                 }
             }
 
@@ -615,7 +640,8 @@ namespace Artmann.Net
             SetAdmin(peer, isRight || peer.player.isAdmin, isLoginAnswer: true);
         }
 
-        // Once for each promotion, and only for the last one: that key is the one the player's game kept.
+        // Once for each promotion, and only for the last one: that key is the one the player's game waits to keep. It
+        // keeps an older one until it hears that this one was stored.
         private void HandleAdminKey(HostPeer peer, byte[] frame)
         {
             var message = _frames.DecodePlain<AdminKeyMessage>(frame);
@@ -626,17 +652,19 @@ namespace Artmann.Net
 
             peer.isKeyAsked = false;
             var key = message.publicKey;
-            if (!_passwords.IsNewAdminKey(key))
+            var isStored = false;
+            if (_passwords.IsNewAdminKey(key))
+            {
+                // The admin can revoke from inside.
+                isStored = _settings.admin.KeyGiven(peer.player.id, key) && peer.player.isAdmin;
+                peer.adminKey = isStored ? key : peer.adminKey;
+            }
+            else
             {
                 Log(LogLevel.Warn, $"{peer.player.name} sent no usable admin key");
-                return;
             }
 
-            // The admin can revoke from inside.
-            if (_settings.admin.KeyGiven(peer.player.id, key) && peer.player.isAdmin)
-            {
-                peer.adminKey = key;
-            }
+            Send(peer, _frames.Encode(NetMessageKind.AdminKeyAnswer, new AdminKeyAnswerMessage { ask = message.ask, isStored = isStored }));
         }
 
         private void HandleAdminCommand(HostPeer peer, byte[] frame)
@@ -734,7 +762,7 @@ namespace Artmann.Net
             {
                 if (refusal == NetRefusal.WrongPassword)
                 {
-                    _passwords.StartCooldown(peer.link.Address, isAdmin: false);
+                    _passwords.StartCooldown(peer.AddressKey, isAdmin: false);
                 }
 
                 Send(peer, _frames.Encode(NetMessageKind.Refused, new RefusedMessage { reason = (int)refusal, version = _game.Version }));
@@ -759,7 +787,7 @@ namespace Artmann.Net
                 playerId = peer.player.id,
                 players = _players,
                 inLobby = IsInLobby,
-                hasAdmin = _passwords.HasAdminPassword,
+                hasAdmin = _passwords.HasAdminLogin,
             }));
 
             if (IsInLobby)
@@ -776,6 +804,7 @@ namespace Artmann.Net
 
         private void UpdateSnapshotUploads(float deltaSeconds)
         {
+            ForgetOldSnapshots(deltaSeconds);
             if (IsInLobby)
             {
                 return;
@@ -791,7 +820,7 @@ namespace Artmann.Net
                     continue;
                 }
 
-                if (active >= slots)
+                if (active >= slots || _nextSnapshots.ContainsKey(peer.AddressKey))
                 {
                     TellQueued(peer, deltaSeconds);
                     continue;
@@ -808,6 +837,7 @@ namespace Artmann.Net
                     }
                 }
 
+                StartSnapshotInterval(peer);
                 var isSent = TrySendWorld(peer);
                 if (_session != session)
                 {
@@ -819,6 +849,34 @@ namespace Artmann.Net
                     active++;
                 }
             }
+        }
+
+        private void ForgetOldSnapshots(float deltaSeconds)
+        {
+            _snapshotClock += deltaSeconds;
+            foreach (var (address, endsAt) in _nextSnapshots)
+            {
+                if (_snapshotClock >= endsAt)
+                {
+                    // A dictionary allows this while it is read.
+                    _nextSnapshots.Remove(address);
+                }
+            }
+        }
+
+        private void StartSnapshotInterval(HostPeer peer)
+        {
+            if (_limits.snapshotAddressIntervalSeconds > 0f && !IsLocal(peer.link.Address))
+            {
+                _nextSnapshots[peer.AddressKey] = _snapshotClock + _limits.snapshotAddressIntervalSeconds;
+            }
+        }
+
+        // On this machine, or a link that doesn't know its address.
+        private static bool IsLocal(string address)
+        {
+            return string.IsNullOrWhiteSpace(address) || address == LoopbackTransport.DefaultAddress
+                || (IPAddress.TryParse(address, out var ip) && IPAddress.IsLoopback(ip));
         }
 
         // The uploads still going on. One that stopped moving, or is far too slow, is closed.
@@ -911,7 +969,7 @@ namespace Artmann.Net
 
         private NetRefusal Check(HostPeer peer, HelloMessage hello)
         {
-            var address = peer.link.Address;
+            var address = peer.AddressKey;
             if (_settings.bans != null && _settings.bans.IsBanned(address))
             {
                 return NetRefusal.Banned;
@@ -1182,6 +1240,7 @@ namespace Artmann.Net
             }
         }
 
+        // A player whose link closed stays until RemoveDropped takes them out, so PlayerLeft can still look them up.
         private void RebuildPlayers()
         {
             _players.Clear();
@@ -1191,7 +1250,7 @@ namespace Artmann.Net
             }
             foreach (var peer in _peers)
             {
-                if (peer.IsJoined)
+                if (peer.player != null)
                 {
                     _players.Add(peer.player);
                 }
