@@ -20,8 +20,12 @@ namespace Artmann.Net.Server.Tests
         public void GiveOutputBack()
         {
             _output.open.Set();
+
+            // The console's thread still writes what was queued, to whatever Console.Out is by then: the next test's.
+            var isDone = _output.thread?.Join(WaitMs) ?? true;
             Console.SetOut(_before);
             _output.Dispose();
+            Assert.That(isDone, Is.True, "the console's thread still writes");
         }
 
         [Test]
@@ -60,6 +64,9 @@ namespace Artmann.Net.Server.Tests
             public readonly ManualResetEventSlim open = new();
             private readonly List<string> _lines = new();
 
+            // The one that writes.
+            public volatile Thread thread;
+
             public List<string> Lines
             {
                 get
@@ -73,6 +80,7 @@ namespace Artmann.Net.Server.Tests
 
             public override void WriteLine(string value)
             {
+                thread = Thread.CurrentThread;
                 reached.Set();
                 open.Wait(2 * WaitMs);
                 lock (_lines)
